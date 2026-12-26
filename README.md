@@ -74,10 +74,10 @@
 | 字段 | 默认值 | 说明 |
 | :--- | :---: | :--- |
 | `enabled` | `true` | 全局开关 |
-| `maxFps` | `120` | 弹窗刷新上限 (15–240) |
-| `blurRadiusDip` | `1.4` | 玻璃内部轻模糊半径（越小越清透） |
-| `bezelWidthDip` | `26` | 边缘透镜倒角宽度 |
-| `refractionStrengthDip` | `24` | 光学折射位移强度 |
+| `maxFps` | `240` | 弹窗刷新上限 (15–240) |
+| `blurRadiusDip` | `2.0` | 玻璃内部轻模糊半径（越小越清透） |
+| `bezelWidthDip` | `30` | 边缘透镜倒角宽度 |
+| `refractionStrengthDip` | `27` | 光学折射位移强度 |
 | `dispersion` | `0.032` | RGB 色散强度 |
 | `saturation` | `1.32` | 背景透出饱和度增强 |
 | `baseTintAlpha` / `maxTintAlpha` | `0.18` / `0.38` | 玻璃底色透明度区间 |

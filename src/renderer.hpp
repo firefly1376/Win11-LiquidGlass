@@ -618,6 +618,16 @@ public:
             popupFadeStartMs_.clear();
             popupIdleDiffInFlight_.store(false);
             std::lock_guard<std::mutex> lock(d3dMutex_);
+            // Flush a fully transparent frame so DWM never flashes a stale panel when reopened
+            if (d3dCtx_ && popupBackRtv_ && swapChainPopup_) {
+                const float clearCol[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                ID3D11RenderTargetView* rtv = popupBackRtv_.get();
+                d3dCtx_->OMSetRenderTargets(1, &rtv, nullptr);
+                d3dCtx_->RSSetState(nullptr);
+                d3dCtx_->ClearRenderTargetView(rtv, clearCol);
+                swapChainPopup_->Present(0, 0);
+                d3dCtx_->Flush();
+            }
             hasPopupDirtyBounds_ = false;
             cachedPopupDirtyBounds_ = RECT{0, 0, 0, 0};
             lastPopupOutCards_.clear();
@@ -1042,12 +1052,14 @@ public:
         }
         bool wasPopupShown = popupShown_.load();
         bool popupShownLocal = wasPopupShown;
-        bool zUpdated = EnsureOverlayPos(overlayHwnd_, insertAfter, monRect_.left, monRect_.top, monW_, popupH_,
-                                         popupShownLocal, lastPopupInsertAfter_);
-        popupShown_.store(popupShownLocal);
-        if (zUpdated && insertAfter != HWND_TOPMOST) {
-            LogLine(logEnabled_, L"Popup Z-order updated: host=0x%p band=%lu prevOfOverlay=0x%p",
-                    hostHwnd, chosenBand, GetWindow(overlayHwnd_, GW_HWNDPREV));
+        if (wasPopupShown) {
+            bool zUpdated = EnsureOverlayPos(overlayHwnd_, insertAfter, monRect_.left, monRect_.top, monW_, popupH_,
+                                             popupShownLocal, lastPopupInsertAfter_);
+            popupShown_.store(popupShownLocal);
+            if (zUpdated && insertAfter != HWND_TOPMOST) {
+                LogLine(logEnabled_, L"Popup Z-order updated: host=0x%p band=%lu prevOfOverlay=0x%p",
+                        hostHwnd, chosenBand, GetWindow(overlayHwnd_, GW_HWNDPREV));
+            }
         }
 
         uint64_t nowMs = GetTickCount64();
@@ -1084,153 +1096,189 @@ public:
             return true;
         };
 
-        std::lock_guard<std::mutex> lock(d3dMutex_);
-        RECT popupBounds = ComputeCardBounds(outCards, cfg, 0, popupH_);
-        cachedPopupDirtyBounds_ = popupBounds;
-        hasPopupDirtyBounds_ = true;
-
-        bool geomChanged = !popupCardsEqual(lastPopupOutCards_, outCards);
-        outAnimating = geomChanged || fadeAnimating || forceRedraw || !wasPopupShown;
-
-        if (!accumInitialized_ || !accumCaptureSrv_) return false;
-        if (!EnsurePopupDiffTargetsLocked()) return false;
-
-        auto renderPopupNow = [&]() {
-            LARGE_INTEGER freq{}, t0{}, t1{};
-            QueryPerformanceFrequency(&freq);
-            QueryPerformanceCounter(&t0);
-            if (activeFrameTime100ns_ > 0) {
-                double age = static_cast<double>(NowQpc100ns() - activeFrameTime100ns_) / 10000.0;
-                if (age >= 0.0 && age < 2000.0) {
-                    perfCapAgeSumMs_ += age;
-                    perfCapAgeSamples_++;
+        auto popupIdentityChanged = [](const std::vector<PanelCard>& a, const std::vector<PanelCard>& b) -> bool {
+            if (a.size() != b.size()) return true;
+            for (size_t i = 0; i < a.size(); ++i) {
+                bool found = false;
+                for (size_t j = 0; j < b.size(); ++j) {
+                    if (a[i].kind == b[j].kind && a[i].hostHwnd == b[j].hostHwnd) {
+                        found = true;
+                        break;
+                    }
                 }
+                if (!found) return true;
             }
-            RenderToTargetLocked(outCards, cfg, popupBackRtv_.get(), swapChainPopup_.get(),
-                                 0.0f, 0.0f, static_cast<float>(monW_), static_cast<float>(popupH_), &popupClearState_);
-            QueryPerformanceCounter(&t1);
-            perfRenderCpuSumMs_ += (static_cast<double>(t1.QuadPart - t0.QuadPart) * 1000.0) / static_cast<double>(freq.QuadPart);
-            perfRenderSamples_++;
-            popupRenderedCount_.fetch_add(1);
+            return false;
         };
 
-        // Case A: Animating (open/close/slide/fade/config change)
-        if (outAnimating) {
-            popupIdleDiffInFlight_.store(false);
-            popupActiveDiffPending_ = false;
-            popupIdleSnapFresh_ = false;
-            renderPopupNow();
-            CopyAccumToPopupSnapLocked(popupBounds);
-            popupActiveUntilMs_ = nowMs + 350;
-            lastPopupRenderedDirtySeq_ = popupDirtySeq_.load();
-            lastPopupRenderMs_ = nowMs;
-            lastPopupOutCards_ = outCards;
-            return true;
-        }
+        bool rendered = false;
+        {
+            std::lock_guard<std::mutex> lock(d3dMutex_);
+            RECT popupBounds = ComputeCardBounds(outCards, cfg, 0, popupH_);
+            cachedPopupDirtyBounds_ = popupBounds;
+            hasPopupDirtyBounds_ = true;
 
-        // Case B: Stationary popup — skip if nothing behind it changed
-        uint64_t curDirtySeq = popupDirtySeq_.load();
-        if (curDirtySeq == lastPopupRenderedDirtySeq_ && !popupIdleDiffInFlight_.load()) {
-            return false;
-        }
+            if (wasPopupShown && popupIdentityChanged(lastPopupOutCards_, outCards)) {
+                popupClearState_.Reset();
+            }
 
-        uint64_t minIntervalMs = static_cast<uint64_t>((std::max)(4, 1000 / (std::clamp)(cfg.maxFps, 30, 240)));
-        if (!popupIdleDiffInFlight_.load() && (nowMs - lastPopupRenderMs_) < minIntervalMs) {
-            return false;
-        }
+            bool geomChanged = !popupCardsEqual(lastPopupOutCards_, outCards);
+            outAnimating = geomChanged || fadeAnimating || forceRedraw || !wasPopupShown;
 
-        bool lbuttonDown = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
-        if (lbuttonDown) {
-            popupActiveUntilMs_ = nowMs + 350;
-        }
+            if (!accumInitialized_ || !accumCaptureSrv_) return false;
+            if (!EnsurePopupDiffTargetsLocked()) return false;
 
-        if ((nowMs < popupActiveUntilMs_) || !hasLastPopupSnap_) {
-            popupIdleDiffInFlight_.store(false);
-            popupIdleSnapFresh_ = false;
-            if (popupActiveDiffPending_ && popupDiffQueries_[1]) {
-                UINT64 changedPixels = 0;
-                HRESULT qr = d3dCtx_->GetData(popupDiffQueries_[1].get(), &changedPixels, sizeof(changedPixels),
-                                              D3D11_ASYNC_GETDATA_DONOTFLUSH);
-                if (qr == S_OK) {
-                    popupActiveDiffPending_ = false;
-                    if (changedPixels > 0) {
+            auto renderPopupNow = [&]() {
+                LARGE_INTEGER freq{}, t0{}, t1{};
+                QueryPerformanceFrequency(&freq);
+                QueryPerformanceCounter(&t0);
+                if (activeFrameTime100ns_ > 0) {
+                    double age = static_cast<double>(NowQpc100ns() - activeFrameTime100ns_) / 10000.0;
+                    if (age >= 0.0 && age < 2000.0) {
+                        perfCapAgeSumMs_ += age;
+                        perfCapAgeSamples_++;
+                    }
+                }
+                RenderToTargetLocked(outCards, cfg, popupBackRtv_.get(), swapChainPopup_.get(),
+                                     0.0f, 0.0f, static_cast<float>(monW_), static_cast<float>(popupH_), &popupClearState_);
+                QueryPerformanceCounter(&t1);
+                perfRenderCpuSumMs_ += (static_cast<double>(t1.QuadPart - t0.QuadPart) * 1000.0) / static_cast<double>(freq.QuadPart);
+                perfRenderSamples_++;
+                popupRenderedCount_.fetch_add(1);
+            };
+
+            // Case A: Animating (open/close/slide/fade/config change)
+            if (outAnimating) {
+                popupIdleDiffInFlight_.store(false);
+                popupActiveDiffPending_ = false;
+                popupIdleSnapFresh_ = false;
+                renderPopupNow();
+                if (!wasPopupShown) {
+                    d3dCtx_->Flush();
+                }
+                CopyAccumToPopupSnapLocked(popupBounds);
+                popupActiveUntilMs_ = nowMs + 350;
+                lastPopupRenderedDirtySeq_ = popupDirtySeq_.load();
+                lastPopupRenderMs_ = nowMs;
+                lastPopupOutCards_ = outCards;
+                rendered = true;
+            } else {
+                // Case B: Stationary popup — skip if nothing behind it changed
+                uint64_t curDirtySeq = popupDirtySeq_.load();
+                if (curDirtySeq == lastPopupRenderedDirtySeq_ && !popupIdleDiffInFlight_.load()) {
+                    return false;
+                }
+
+                uint64_t minIntervalMs = static_cast<uint64_t>((std::max)(4, 1000 / (std::clamp)(cfg.maxFps, 30, 240)));
+                if (!popupIdleDiffInFlight_.load() && (nowMs - lastPopupRenderMs_) < minIntervalMs) {
+                    return false;
+                }
+
+                bool lbuttonDown = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+                if (lbuttonDown) {
+                    popupActiveUntilMs_ = nowMs + 350;
+                }
+
+                if ((nowMs < popupActiveUntilMs_) || !hasLastPopupSnap_) {
+                    popupIdleDiffInFlight_.store(false);
+                    popupIdleSnapFresh_ = false;
+                    if (popupActiveDiffPending_ && popupDiffQueries_[1]) {
+                        UINT64 changedPixels = 0;
+                        HRESULT qr = d3dCtx_->GetData(popupDiffQueries_[1].get(), &changedPixels, sizeof(changedPixels),
+                                                      D3D11_ASYNC_GETDATA_DONOTFLUSH);
+                        if (qr == S_OK) {
+                            popupActiveDiffPending_ = false;
+                            if (changedPixels > 0) {
+                                popupActiveUntilMs_ = nowMs + 350;
+                            }
+                        }
+                    }
+                    if (!popupActiveDiffPending_ && (nowMs - lastPopupActiveDiffCheckMs_) >= 80) {
+                        if (hasLastPopupSnap_ && popupDiffQueries_[1] && popupSnapSrv_) {
+                            SubmitPopupDiffQueryLocked(1, outCards, cfg, popupSnapSrv_.get());
+                            popupActiveDiffPending_ = true;
+                        }
+                        CopyAccumToPopupSnapLocked(popupBounds);
+                        lastPopupActiveDiffCheckMs_ = nowMs;
+                    }
+                    renderPopupNow();
+                    if (!hasLastPopupSnap_) {
+                        CopyAccumToPopupSnapLocked(popupBounds);
+                    }
+                    lastPopupRenderedDirtySeq_ = curDirtySeq;
+                    lastPopupRenderMs_ = nowMs;
+                    rendered = true;
+                } else {
+                    // Stationary idle: verify real pixel diff to break selfPresentDirty=1 feedback loop
+                    if (!popupIdleSnapFresh_) {
+                        CopyAccumToPopupSnapLocked(popupBounds);
+                        popupIdleSnapFresh_ = true;
+                    }
+                    if (!popupDiffQueries_[0] || !popupSnapSrv_) {
                         popupActiveUntilMs_ = nowMs + 350;
+                        popupIdleSnapFresh_ = false;
+                        renderPopupNow();
+                        CopyAccumToPopupSnapLocked(popupBounds);
+                        lastPopupRenderedDirtySeq_ = curDirtySeq;
+                        lastPopupRenderMs_ = nowMs;
+                        rendered = true;
+                    } else if (popupIdleDiffInFlight_.load()) {
+                        UINT64 changedPixels = 0;
+                        HRESULT qr = d3dCtx_->GetData(popupDiffQueries_[0].get(), &changedPixels, sizeof(changedPixels),
+                                                      D3D11_ASYNC_GETDATA_DONOTFLUSH);
+                        if (qr == S_FALSE) return false;
+                        popupIdleDiffInFlight_.store(false);
+                        lastPopupRenderedDirtySeq_ = curDirtySeq;
+                        if (qr == S_OK && changedPixels > 0) {
+                            popupActiveUntilMs_ = nowMs + 350;
+                            popupIdleSnapFresh_ = false;
+                            renderPopupNow();
+                            CopyAccumToPopupSnapLocked(popupBounds);
+                            lastPopupRenderMs_ = nowMs;
+                            rendered = true;
+                        } else {
+                            popupSkippedIdleCount_.fetch_add(1);
+                            return false;
+                        }
+                    } else {
+                        SubmitPopupDiffQueryLocked(0, outCards, cfg, popupSnapSrv_.get());
+                        d3dCtx_->Flush();
+                        UINT64 changedPixels = 0;
+                        HRESULT qr = d3dCtx_->GetData(popupDiffQueries_[0].get(), &changedPixels, sizeof(changedPixels),
+                                                      D3D11_ASYNC_GETDATA_DONOTFLUSH);
+                        if (qr == S_OK) {
+                            lastPopupRenderedDirtySeq_ = curDirtySeq;
+                            if (changedPixels > 0) {
+                                popupActiveUntilMs_ = nowMs + 350;
+                                popupIdleSnapFresh_ = false;
+                                renderPopupNow();
+                                CopyAccumToPopupSnapLocked(popupBounds);
+                                lastPopupRenderMs_ = nowMs;
+                                rendered = true;
+                            } else {
+                                popupSkippedIdleCount_.fetch_add(1);
+                                return false;
+                            }
+                        } else {
+                            popupIdleDiffInFlight_.store(true);
+                            return false;
+                        }
                     }
                 }
             }
-            if (!popupActiveDiffPending_ && (nowMs - lastPopupActiveDiffCheckMs_) >= 80) {
-                if (hasLastPopupSnap_ && popupDiffQueries_[1] && popupSnapSrv_) {
-                    SubmitPopupDiffQueryLocked(1, outCards, cfg, popupSnapSrv_.get());
-                    popupActiveDiffPending_ = true;
-                }
-                CopyAccumToPopupSnapLocked(popupBounds);
-                lastPopupActiveDiffCheckMs_ = nowMs;
-            }
-            renderPopupNow();
-            if (!hasLastPopupSnap_) {
-                CopyAccumToPopupSnapLocked(popupBounds);
-            }
-            lastPopupRenderedDirtySeq_ = curDirtySeq;
-            lastPopupRenderMs_ = nowMs;
-            return true;
         }
 
-        // Stationary idle: verify real pixel diff to break selfPresentDirty=1 feedback loop
-        if (!popupIdleSnapFresh_) {
-            CopyAccumToPopupSnapLocked(popupBounds);
-            popupIdleSnapFresh_ = true;
-        }
-        if (!popupDiffQueries_[0] || !popupSnapSrv_) {
-            popupActiveUntilMs_ = nowMs + 350;
-            popupIdleSnapFresh_ = false;
-            renderPopupNow();
-            CopyAccumToPopupSnapLocked(popupBounds);
-            lastPopupRenderedDirtySeq_ = curDirtySeq;
-            lastPopupRenderMs_ = nowMs;
-            return true;
-        }
-        if (popupIdleDiffInFlight_.load()) {
-            UINT64 changedPixels = 0;
-            HRESULT qr = d3dCtx_->GetData(popupDiffQueries_[0].get(), &changedPixels, sizeof(changedPixels),
-                                          D3D11_ASYNC_GETDATA_DONOTFLUSH);
-            if (qr == S_FALSE) return false;
-            popupIdleDiffInFlight_.store(false);
-            lastPopupRenderedDirtySeq_ = curDirtySeq;
-            if (qr == S_OK && changedPixels > 0) {
-                popupActiveUntilMs_ = nowMs + 350;
-                popupIdleSnapFresh_ = false;
-                renderPopupNow();
-                CopyAccumToPopupSnapLocked(popupBounds);
-                lastPopupRenderMs_ = nowMs;
-                return true;
-            } else {
-                popupSkippedIdleCount_.fetch_add(1);
-                return false;
-            }
-        } else {
-            SubmitPopupDiffQueryLocked(0, outCards, cfg, popupSnapSrv_.get());
-            d3dCtx_->Flush();
-            UINT64 changedPixels = 0;
-            HRESULT qr = d3dCtx_->GetData(popupDiffQueries_[0].get(), &changedPixels, sizeof(changedPixels),
-                                          D3D11_ASYNC_GETDATA_DONOTFLUSH);
-            if (qr == S_OK) {
-                lastPopupRenderedDirtySeq_ = curDirtySeq;
-                if (changedPixels > 0) {
-                    popupActiveUntilMs_ = nowMs + 350;
-                    popupIdleSnapFresh_ = false;
-                    renderPopupNow();
-                    CopyAccumToPopupSnapLocked(popupBounds);
-                    lastPopupRenderMs_ = nowMs;
-                    return true;
-                } else {
-                    popupSkippedIdleCount_.fetch_add(1);
-                    return false;
-                }
-            } else {
-                popupIdleDiffInFlight_.store(true);
-                return false;
+        // Reveal hidden popup overlay ONLY after its fresh first frame is already presented & flushed
+        if (!wasPopupShown && rendered) {
+            bool zUpdated = EnsureOverlayPos(overlayHwnd_, insertAfter, monRect_.left, monRect_.top, monW_, popupH_,
+                                             popupShownLocal, lastPopupInsertAfter_);
+            popupShown_.store(popupShownLocal);
+            if (zUpdated && insertAfter != HWND_TOPMOST) {
+                LogLine(logEnabled_, L"Popup Z-order updated: host=0x%p band=%lu prevOfOverlay=0x%p",
+                        hostHwnd, chosenBand, GetWindow(overlayHwnd_, GW_HWNDPREV));
             }
         }
+        return rendered;
     }
 
 private:
@@ -1682,10 +1730,11 @@ private:
 
     void CopyAccumToPopupSnapLocked(const RECT& bounds) {
         if (!popupSnapTex_ || !accumCaptureTex_ || popupH_ <= 0) return;
-        LONG l = (std::clamp)(bounds.left, 0L, static_cast<LONG>(monW_));
-        LONG t = (std::clamp)(bounds.top, 0L, static_cast<LONG>(popupH_));
-        LONG r = (std::clamp)(bounds.right, 0L, static_cast<LONG>(monW_));
-        LONG b = (std::clamp)(bounds.bottom, 0L, static_cast<LONG>(popupH_));
+        // Include a 4px halo so PSDiff's (+/-1, +/-1) offsets + bilinear filter stay inside copied pixels
+        LONG l = (std::clamp)(bounds.left - 4L, 0L, static_cast<LONG>(monW_));
+        LONG t = (std::clamp)(bounds.top - 4L, 0L, static_cast<LONG>(popupH_));
+        LONG r = (std::clamp)(bounds.right + 4L, 0L, static_cast<LONG>(monW_));
+        LONG b = (std::clamp)(bounds.bottom + 4L, 0L, static_cast<LONG>(popupH_));
         if (r <= l || b <= t) return;
         D3D11_BOX box{static_cast<UINT>(l), static_cast<UINT>(t), 0,
                       static_cast<UINT>(r), static_cast<UINT>(b), 1};

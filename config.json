@@ -1,9 +1,9 @@
 {
   "enabled": true,
-  "maxFps": 120,
-  "blurRadiusDip": 1.4,
-  "bezelWidthDip": 26,
-  "refractionStrengthDip": 24,
+  "maxFps": 240,
+  "blurRadiusDip": 2.0,
+  "bezelWidthDip": 30,
+  "refractionStrengthDip": 27,
   "dispersion": 0.032,
   "saturation": 1.32,
   "baseTintAlpha": 0.18,
