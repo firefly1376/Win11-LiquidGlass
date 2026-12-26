@@ -154,7 +154,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR lpCmdLine, int) {
     app.cfg.LoadOrCreate();
     app.cfgMtime = lgp::GlassConfig::GetFileMtime(lgp::GlassConfig::DefaultConfigPath());
 
-    lgp::LogLine(app.cfg.logDiagnostics, L"=== LiquidGlassPanels v3.5 starting (selfTest=%d) ===", selfTest ? 1 : 0);
+    lgp::LogLine(app.cfg.logDiagnostics, L"=== LiquidGlassPanels v3.9 starting (selfTest=%d) ===", selfTest ? 1 : 0);
 
     if (!app.renderer.Init(hInstance, app.cfg)) {
         lgp::LogLine(true, L"FATAL: renderer.Init failed");
@@ -254,7 +254,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR lpCmdLine, int) {
         app.nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
         app.nid.uCallbackMessage = WM_TRAYICON;
         app.nid.hIcon = hTrayIcon;
-        wcscpy_s(app.nid.szTip, L"Liquid Glass v3.5 (Taskbar + Panels)");
+        wcscpy_s(app.nid.szTip, L"Liquid Glass v3.9 (Taskbar + Panels)");
         BOOL added = Shell_NotifyIconW(NIM_ADD, &app.nid);
         app.trayAdded = (added != FALSE);
         app.lastShellTrayHwnd = FindWindowW(L"Shell_TrayWnd", nullptr);
@@ -265,6 +265,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR lpCmdLine, int) {
     uint64_t lastCfgCheckMs = 0;
     size_t lastPopupCount = 0;
     size_t lastTbCount = 0;
+    bool lastTbOccluded = false;
+    HWND lastFgHwnd = nullptr;
+    uint64_t lastOccCheckMs = 0;
     while (!app.quit) {
         MSG msg;
         while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
@@ -276,6 +279,10 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR lpCmdLine, int) {
 
         app.renderer.TickSnapshotSafety();
         app.renderer.ConsumeResyncIfNeeded();
+
+        for (uint32_t wakePid : app.renderer.ConsumeWakePids()) {
+            app.bridge.TryConnectPid(wakePid);
+        }
 
         uint64_t now = GetTickCount64();
         if (now - lastCfgCheckMs > 1000) {
@@ -306,6 +313,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR lpCmdLine, int) {
             continue;
         }
 
+        uint64_t seqBeforeRender = app.bridge.TotalSequence();
         auto allCards = app.bridge.ReadActiveCards(350);
         size_t connCount = app.bridge.ConnectedCount();
         if (connCount != app.lastConnCount) {
@@ -326,6 +334,34 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR lpCmdLine, int) {
         for (const auto& c : allCards) {
             if (lgp::IsTaskbarKind(c.card.kind)) tbCards.push_back(c);
             else popupCards.push_back(c);
+        }
+
+        if (!tbCards.empty()) {
+            HWND trayHwnd = reinterpret_cast<HWND>(static_cast<uintptr_t>(tbCards[0].card.hostHwnd));
+            HWND fg = GetForegroundWindow();
+            if (fg != lastFgHwnd || (now - lastOccCheckMs) >= 50 || lastTbOccluded) {
+                lastFgHwnd = fg;
+                lastOccCheckMs = now;
+                std::wstring blockerCls;
+                bool occ = app.renderer.IsTaskbarOccludedOrHidden(trayHwnd, &blockerCls);
+                if (occ != lastTbOccluded) {
+                    lastTbOccluded = occ;
+                    if (occ) {
+                        lgp::LogLine(app.cfg.logDiagnostics,
+                                     L"Taskbar occluded (blocker=%s) -> hiding taskbar overlay",
+                                     blockerCls.empty() ? L"unknown" : blockerCls.c_str());
+                    } else {
+                        lgp::LogLine(app.cfg.logDiagnostics,
+                                     L"Taskbar unoccluded -> restoring taskbar overlay");
+                        app.forceTbRedraw = true;
+                    }
+                }
+            }
+            if (lastTbOccluded) {
+                tbCards.clear();
+            }
+        } else {
+            lastTbOccluded = false;
         }
 
         if (tbCards.size() != lastTbCount) {
@@ -389,8 +425,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR lpCmdLine, int) {
             double elapsedMs = (f.QuadPart > 0)
                 ? (static_cast<double>(t1.QuadPart - t0.QuadPart) * 1000.0 / static_cast<double>(f.QuadPart))
                 : 0.0;
-            if (FAILED(dfHr) || elapsedMs < 2.0) {
-                Sleep(3); // Hard guard against DwmFlush early-return spin
+            if (FAILED(dfHr) || elapsedMs < 0.25) {
+                Sleep(1); // Hard guard against DwmFlush early-return spin
             }
         };
 
@@ -399,11 +435,20 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR lpCmdLine, int) {
             app.renderer.RenderPopupCards(popupCards, app.cfg, app.forcePopupRedraw, popupAnimating);
             app.forcePopupRedraw = false;
             app.renderer.CommitIfNeeded();
-            if (popupAnimating || tbAnimating) {
+            if (popupAnimating || app.renderer.IsPopupUiAnimating()) {
+                if (app.bridge.TotalSequence() == seqBeforeRender) {
+                    HANDLE ev = app.renderer.FrameEvent();
+                    if (ev) {
+                        MsgWaitForMultipleObjects(1, &ev, FALSE, 2, QS_ALLINPUT);
+                    } else {
+                        Sleep(2);
+                    }
+                }
+            } else if (tbAnimating) {
                 guardedDwmFlush();
             } else {
                 HANDLE ev = app.renderer.FrameEvent();
-                DWORD waitMs = app.renderer.IsPopupIdleDiffInFlight() ? 2 : 8;
+                DWORD waitMs = app.renderer.IsPopupIdleDiffInFlight() ? 2 : 4;
                 if (ev) {
                     MsgWaitForMultipleObjects(1, &ev, FALSE, waitMs, QS_ALLINPUT);
                 } else {
@@ -428,9 +473,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR lpCmdLine, int) {
             } else {
                 HANDLE ev = app.renderer.FrameEvent();
                 if (ev) {
-                    MsgWaitForMultipleObjects(1, &ev, FALSE, 16, QS_ALLINPUT);
+                    MsgWaitForMultipleObjects(1, &ev, FALSE, 2, QS_ALLINPUT);
                 } else {
-                    Sleep(15);
+                    Sleep(2);
                 }
             }
         }
@@ -444,7 +489,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR lpCmdLine, int) {
     if (ownsBigIcon && hBigIcon) DestroyIcon(hBigIcon);
     app.renderer.Shutdown();
     timeEndPeriod(1);
-    lgp::LogLine(app.cfg.logDiagnostics, L"=== LiquidGlassPanels v3.5 exited cleanly ===");
+    lgp::LogLine(app.cfg.logDiagnostics, L"=== LiquidGlassPanels v3.9 exited cleanly ===");
     if (hMutex) CloseHandle(hMutex);
     return 0;
 }

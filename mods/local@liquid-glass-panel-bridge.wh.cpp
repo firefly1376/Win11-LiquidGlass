@@ -2,7 +2,7 @@
 // @id              local@liquid-glass-panel-bridge
 // @name            Liquid Glass Panel Bridge
 // @description     Unified sole XAML consumer for Taskbar Dock, System Tray, Overflow Icons, Start Menu, Control Center, Notification Center, and Toast banners -> LiquidGlassPanels.exe.
-// @version         3.1.3
+// @version         3.1.8
 // @author          Local
 // @include         explorer.exe
 // @include         StartMenuExperienceHost.exe
@@ -44,6 +44,7 @@ Sets `WDA_EXCLUDEFROMCAPTURE` ONLY while `LiquidGlassPanels.exe` is alive and no
 
 #include <Unknwn.h>
 #include <combaseapi.h>
+#include <d2d1.h>
 #include <dwmapi.h>
 #include <initguid.h>
 #include <ocidl.h>
@@ -57,6 +58,7 @@ Sets `WDA_EXCLUDEFROMCAPTURE` ONLY while `LiquidGlassPanels.exe` is alive and no
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -66,21 +68,32 @@ Sets `WDA_EXCLUDEFROMCAPTURE` ONLY while `LiquidGlassPanels.exe` is alive and no
 #undef GetCurrentTime
 #include <winrt/base.h>
 #include <winrt/Windows.Foundation.h>
+#include <winrt/Windows.Foundation.Collections.h>
+#include <winrt/Windows.Foundation.Numerics.h>
+#include <winrt/Windows.Graphics.h>
 #include <winrt/Windows.UI.h>
 #include <winrt/Windows.UI.Composition.h>
 #include <winrt/Windows.UI.Core.h>
 #include <winrt/Windows.UI.Xaml.Controls.h>
+#include <winrt/Windows.UI.Xaml.Controls.Primitives.h>
 #include <winrt/Windows.UI.Xaml.Hosting.h>
+#include <winrt/Windows.UI.Xaml.Input.h>
 #include <winrt/Windows.UI.Xaml.Media.h>
+#include <winrt/Windows.UI.Xaml.Media.Animation.h>
 #include <winrt/Windows.UI.Xaml.Shapes.h>
 #include <winrt/Windows.UI.Xaml.h>
 
 namespace wf = winrt::Windows::Foundation;
+namespace wg = winrt::Windows::Graphics;
 namespace wui = winrt::Windows::UI;
 namespace wuc = winrt::Windows::UI::Core;
+namespace wucp = winrt::Windows::UI::Composition;
 namespace wux = winrt::Windows::UI::Xaml;
+namespace wuxa = winrt::Windows::UI::Xaml::Media::Animation;
 namespace wuxc = winrt::Windows::UI::Xaml::Controls;
+namespace wuxcp = winrt::Windows::UI::Xaml::Controls::Primitives;
 namespace wuxh = winrt::Windows::UI::Xaml::Hosting;
+namespace wuxi = winrt::Windows::UI::Xaml::Input;
 namespace wuxm = winrt::Windows::UI::Xaml::Media;
 namespace wuxs = winrt::Windows::UI::Xaml::Shapes;
 
@@ -118,6 +131,8 @@ enum PanelKind : uint32_t {
     PANEL_TOAST = 8,
     PANEL_TASKBAR_DOCK = 9,
     PANEL_TASKBAR_TRAY = 10,
+    PANEL_INPUT_SWITCHER = 11,
+    PANEL_START_FLYOUT = 12,
 };
 
 struct PanelCard {
@@ -201,6 +216,29 @@ static HANDLE g_stopEvent = nullptr;
 static std::mutex g_affinityMutex;
 static std::unordered_set<HWND> g_excludedHwnds;
 
+struct ToastAnimState;
+
+struct FlyoutOpenAnim {
+    bool active = false;
+    bool done = false;
+    bool anchorResolved = false;
+    bool anchorBottom = true; // true: opens upward (bottom pinned); false: opens downward (top pinned)
+    int dockEdge = 0;         // 0=Bottom, 1=Top, 2=Left, 3=Right (for InputSwitcher)
+    int64_t startQpc = 0;
+    int64_t qpcFreq = 0;
+    double durMs = 0.0;
+
+    void Reset() {
+        active = false;
+        done = false;
+        anchorResolved = false;
+        anchorBottom = true;
+        dockEdge = 0;
+        startQpc = 0;
+        durMs = 0.0;
+    }
+};
+
 struct TrackedEntry {
     winrt::weak_ref<wux::FrameworkElement> weakEl;
     uint32_t kind = PANEL_NONE;
@@ -210,6 +248,10 @@ struct TrackedEntry {
     bool isRectShape = false;
     bool isDockRepeater = false;
     bool isTrayFrame = false;
+    bool isMenuFlyout = false;
+    FlyoutOpenAnim flyoutAnim;
+    std::shared_ptr<ToastAnimState> toastAnim;
+    std::vector<winrt::weak_ref<wux::FrameworkElement>> auxClearEls;
 };
 
 static std::mutex g_trackedMutex;
@@ -225,6 +267,8 @@ struct ThreadPublishState {
     uint64_t updatedMs = 0;
 };
 static std::mutex g_publishMutex;
+static std::vector<PanelCard> s_lastSentPopups; // Guarded by g_publishMutex
+static constexpr UINT kWmLgpWake = WM_APP + 202;
 static std::mutex g_threadStatesMutex;
 static std::unordered_map<DWORD, ThreadPublishState> g_threadStates;
 static std::atomic<uint32_t> g_overflowProbeLogged{0};
@@ -265,8 +309,9 @@ static uint32_t ComposeReservedField() {
     return (cnt << 16) | (f & 0xFFFFu);
 }
 
-static bool IsRendererAliveAndSnap(bool& outSnapMode) {
+static bool IsRendererAliveAndSnap(bool& outSnapMode, HWND* outHwnd = nullptr) {
     HWND r = FindWindowW(kRendererWndClass, nullptr);
+    if (outHwnd) *outHwnd = r;
     if (!r) {
         outSnapMode = false;
         return false;
@@ -274,6 +319,42 @@ static bool IsRendererAliveAndSnap(bool& outSnapMode) {
     LONG_PTR ud = GetWindowLongPtrW(r, GWLP_USERDATA);
     outSnapMode = (ud & 1) != 0;
     return true;
+}
+
+static bool PopupSubsetEqual(const std::vector<PanelCard>& a, const std::vector<PanelCard>& b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+        const auto& x = a[i];
+        const auto& y = b[i];
+        if (x.kind != y.kind || x.left != y.left || x.top != y.top ||
+            x.right != y.right || x.bottom != y.bottom ||
+            x.hostHwnd != y.hostHwnd ||
+            std::fabs(x.opacity - y.opacity) > 0.005f ||
+            std::fabs(x.cornerRadiusPx - y.cornerRadiusPx) > 0.25f) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void NotifyRendererWake() {
+    if (HWND rendererHwnd = FindWindowW(kRendererWndClass, nullptr)) {
+        PostMessageW(rendererHwnd, kWmLgpWake, static_cast<WPARAM>(GetCurrentProcessId()), 0);
+    }
+}
+
+static void NotifyRendererIfPopupChangedLocked(const std::vector<PanelCard>& outCards) {
+    std::vector<PanelCard> curPopups;
+    curPopups.reserve(outCards.size());
+    for (const auto& c : outCards) {
+        if (c.kind != PANEL_TASKBAR_DOCK && c.kind != PANEL_TASKBAR_TRAY) {
+            curPopups.push_back(c);
+        }
+    }
+    if (!PopupSubsetEqual(s_lastSentPopups, curPopups)) {
+        s_lastSentPopups = std::move(curPopups);
+        NotifyRendererWake();
+    }
 }
 
 // ============================================================================
@@ -394,6 +475,7 @@ static void TouchTimestampAndPruneHidden(bool rendererAlive, bool snapMode) {
             std::lock_guard<std::mutex> tsLock(g_threadStatesMutex);
             g_threadStates.clear();
         }
+        s_lastSentPopups.clear();
         RestoreAllAffinities();
         std::lock_guard<std::mutex> lock(g_sharedMutex);
         if (!g_shared) return;
@@ -475,6 +557,7 @@ static void TouchTimestampAndPruneHidden(bool rendererAlive, bool snapMode) {
         bool wantExclude = g_excludeFromCapture.load() && !snapMode;
         UpdateAffinitiesForActiveHwnds(mergedRoots, wantExclude, false);
         PublishCards(outCards);
+        NotifyRendererIfPopupChangedLocked(outCards);
         return;
     }
 
@@ -562,6 +645,7 @@ static void ApplyBorderBackground(wux::FrameworkElement const& el, wuxm::Brush c
         else if (auto p = el.try_as<wuxc::Panel>()) p.Background(bg);
         else if (auto cp = el.try_as<wuxc::ContentPresenter>()) cp.Background(bg);
         else if (auto sv = el.try_as<wuxc::ScrollViewer>()) sv.Background(bg);
+        else if (auto c = el.try_as<wuxc::Control>()) c.Background(bg);
     } catch (...) {}
 }
 
@@ -571,6 +655,7 @@ static void ApplyCornerRadius(wux::FrameworkElement const& el, double r) {
         if (auto b = el.try_as<wuxc::Border>()) b.CornerRadius(cr);
         else if (auto g = el.try_as<wuxc::Grid>()) g.CornerRadius(cr);
         else if (auto cp = el.try_as<wuxc::ContentPresenter>()) cp.CornerRadius(cr);
+        else if (auto c = el.try_as<wuxc::Control>()) c.CornerRadius(cr);
     } catch (...) {}
 }
 
@@ -586,6 +671,9 @@ static void ApplyBorderLine(wux::FrameworkElement const& el, double thickness, w
         } else if (auto cp = el.try_as<wuxc::ContentPresenter>()) {
             cp.BorderThickness(t);
             if (thickness > 0.0 && brush) cp.BorderBrush(brush);
+        } else if (auto c = el.try_as<wuxc::Control>()) {
+            c.BorderThickness(t);
+            if (thickness > 0.0 && brush) c.BorderBrush(brush);
         }
     } catch (...) {}
 }
@@ -634,16 +722,18 @@ static double DefaultRadiusForKind(uint32_t kind) {
             return 28.0;
         case PANEL_OVERFLOW:
         case PANEL_TOAST:
+        case PANEL_INPUT_SWITCHER:
             return 20.0;
+        case PANEL_START_FLYOUT:
+            return 16.0;
         default:
             return 24.0;
     }
 }
 
 static void StyleCanvasForRendererState(wux::FrameworkElement const& el, uint32_t kind, bool rendererAlive) {
-    // CRITICAL: TopLevelWindowForOverflowXamlIsland is WS_EX_NOREDIRECTIONBITMAP.
-    // DWM/MIT hit-testing needs alpha >= 1 (#01000000) behind tray icons so clicks do
-    // not pass straight through and dismiss the flyout.
+    // CRITICAL: WS_EX_NOREDIRECTIONBITMAP windows (Overflow, InputSwitcher, Xaml_WindowedPopupClass)
+    // require alpha >= 1 (#01000000) so DWM/MIT hit-testing does not pass clicks straight through.
     double r = DefaultRadiusForKind(kind);
     if (!rendererAlive) {
         ApplyBorderBackground(el, MakeBrush(0xCC, 0x16, 0x18, 0x20));
@@ -660,6 +750,9 @@ static void StyleCanvasForRendererState(wux::FrameworkElement const& el, uint32_
                 }
             } catch (...) {}
         }
+    } else if (kind == PANEL_INPUT_SWITCHER || kind == PANEL_START_FLYOUT) {
+        ApplyBorderBackground(el, MakeBrush(1, 0, 0, 0));
+        try { el.IsHitTestVisible(true); } catch (...) {}
     } else {
         ApplyBorderBackground(el, MakeBrush(0, 0, 0, 0));
     }
@@ -668,7 +761,58 @@ static void StyleCanvasForRendererState(wux::FrameworkElement const& el, uint32_
     ClearShadow(el);
 }
 
-static bool StyleAndCheckTrack(wux::FrameworkElement const& el, TrackedEntry& outEntry) {
+static void EnsureElementBrushArgb(wux::FrameworkElement const& el, uint8_t a, uint8_t r, uint8_t g, uint8_t b) {
+    auto checkAndSet = [&](auto const& ctrl) {
+        bool ok = false;
+        try {
+            if (auto sb = ctrl.Background().template try_as<wuxm::SolidColorBrush>()) {
+                auto col = sb.Color();
+                ok = (col.A == a && col.R == r && col.G == g && col.B == b);
+            } else if (a == 0 && !ctrl.Background()) {
+                ok = true;
+            }
+            if (!ok) ctrl.Background(MakeBrush(a, r, g, b));
+        } catch (...) {}
+    };
+    if (auto br = el.try_as<wuxc::Border>()) checkAndSet(br);
+    else if (auto gr = el.try_as<wuxc::Grid>()) checkAndSet(gr);
+    else if (auto pn = el.try_as<wuxc::Panel>()) checkAndSet(pn);
+    else if (auto cp = el.try_as<wuxc::ContentPresenter>()) checkAndSet(cp);
+    else if (auto sv = el.try_as<wuxc::ScrollViewer>()) checkAndSet(sv);
+    else if (auto ct = el.try_as<wuxc::Control>()) checkAndSet(ct);
+}
+
+static void StyleFlyoutTemplateChildren(wux::DependencyObject const& root, bool rendererAlive,
+                                        std::vector<winrt::weak_ref<wux::FrameworkElement>>* outScrollViewers,
+                                        int depth = 0) {
+    if (!root || depth > 2) return;
+    try {
+        int n = wuxm::VisualTreeHelper::GetChildrenCount(root);
+        for (int i = 0; i < n; ++i) {
+            auto ch = wuxm::VisualTreeHelper::GetChild(root, i);
+            if (!ch) continue;
+            if (auto fe = ch.try_as<wux::FrameworkElement>()) {
+                std::wstring cn = SafeGetName(fe);
+                if (cn == L"MenuFlyoutPresenterBorder" || cn == L"FlyoutPresenterBorder") {
+                    if (rendererAlive) EnsureElementBrushArgb(fe, 1, 0, 0, 0);
+                    else ApplyBorderBackground(fe, MakeBrush(0xCC, 0x16, 0x18, 0x20));
+                    ApplyCornerRadius(fe, 16.0);
+                    ApplyBorderLine(fe, 0.0, nullptr);
+                    ClearShadow(fe);
+                } else if (cn == L"MenuFlyoutPresenterScrollViewer" || cn == L"FlyoutPresenterScrollViewer") {
+                    EnsureElementBrushArgb(fe, 0, 0, 0, 0);
+                    if (outScrollViewers) {
+                        if (auto wk = TryMakeWeak(fe)) outScrollViewers->push_back(wk);
+                    }
+                }
+            }
+            StyleFlyoutTemplateChildren(ch, rendererAlive, outScrollViewers, depth + 1);
+        }
+    } catch (...) {}
+}
+
+static bool StyleAndCheckTrack(wux::FrameworkElement const& el, TrackedEntry& outEntry, wux::FrameworkElement& outTrackEl) {
+    outTrackEl = el;
     if (!el) return false;
     std::wstring n = SafeGetName(el);
     std::wstring tn = SafeGetType(el);
@@ -800,6 +944,56 @@ static bool StyleAndCheckTrack(wux::FrameworkElement const& el, TrackedEntry& ou
             StyleCanvasForRendererState(el, PANEL_OVERFLOW, rendererAlive);
             return true;
         }
+        // Keyboard Layout / Input Switcher (Win+Space / Tray language button)
+        if (n == L"OverlayPanel" && HasAncestorTypeContains(el, L"InputSwitcher", 8)) {
+            wux::FrameworkElement outerEl = el;
+            std::vector<wux::FrameworkElement> chain;
+            chain.push_back(el);
+            try {
+                auto cur = wuxm::VisualTreeHelper::GetParent(el);
+                for (int hop = 0; hop < 3 && cur; ++hop) {
+                    auto pfe = cur.try_as<wux::FrameworkElement>();
+                    if (!pfe) break;
+                    std::wstring ptn = SafeGetType(cur);
+                    if (ptn.find(L"InputSwitcher") != std::wstring::npos) break;
+                    if (ptn == L"Windows.UI.Xaml.Controls.Border" || ptn == L"Windows.UI.Xaml.Controls.Grid") {
+                        outerEl = pfe;
+                        chain.push_back(pfe);
+                    } else {
+                        break;
+                    }
+                    cur = wuxm::VisualTreeHelper::GetParent(cur);
+                }
+            } catch (...) {}
+            for (const auto& item : chain) {
+                if (winrt::get_abi(item) == winrt::get_abi(outerEl)) continue;
+                ApplyBorderBackground(item, MakeBrush(0, 0, 0, 0));
+                ApplyBorderLine(item, 0.0, nullptr);
+                ClearShadow(item);
+                if (auto wk = TryMakeWeak(item)) outEntry.auxClearEls.push_back(wk);
+            }
+            outTrackEl = outerEl;
+            outEntry.kind = PANEL_INPUT_SWITCHER;
+            outEntry.priority = 95;
+            outEntry.isOuterCanvas = true;
+            StyleCanvasForRendererState(outerEl, PANEL_INPUT_SWITCHER, rendererAlive);
+            BridgeLog(L"Matched InputSwitcher OverlayPanel outer='%s' type='%s' aux=%zu",
+                      SafeGetName(outerEl).c_str(), SafeGetType(outerEl).c_str(), outEntry.auxClearEls.size());
+            return true;
+        }
+        if ((n == L"HeaderPanel" || n == L"Footer") && HasAncestorTypeContains(el, L"InputSwitcher", 8)) {
+            ApplyBorderBackground(el, MakeBrush(0, 0, 0, 0));
+            ApplyBorderLine(el, 0.0, nullptr);
+            return false;
+        }
+        if (n == L"ContentRootGrid" && HasAncestorTypeContains(el, L"InputSwitcher", 10)) {
+            outEntry.kind = PANEL_INPUT_SWITCHER;
+            outEntry.priority = 85;
+            outEntry.isOuterCanvas = true;
+            StyleCanvasForRendererState(el, PANEL_INPUT_SWITCHER, rendererAlive);
+            BridgeLog(L"Matched InputSwitcher ContentRootGrid type='%s'", tn.c_str());
+            return true;
+        }
         return false;
     }
 
@@ -808,6 +1002,29 @@ static bool StyleAndCheckTrack(wux::FrameworkElement const& el, TrackedEntry& ou
             n == L"LayerBorder" || n == L"AccentLayerBorder") {
             try { el.Visibility(wux::Visibility::Collapsed); } catch (...) {}
             return false;
+        }
+        if (n == L"MenuFlyoutPresenterBorder" || n == L"FlyoutPresenterBorder") {
+            ApplyBorderBackground(el, rendererAlive ? MakeBrush(1, 0, 0, 0) : MakeBrush(0xCC, 0x16, 0x18, 0x20));
+            ApplyCornerRadius(el, 16.0);
+            ApplyBorderLine(el, 0.0, nullptr);
+            ClearShadow(el);
+            return false;
+        }
+        if (n == L"MenuFlyoutPresenterScrollViewer" || n == L"FlyoutPresenterScrollViewer") {
+            ApplyBorderBackground(el, MakeBrush(0, 0, 0, 0));
+            return false;
+        }
+        if (tn == L"Windows.UI.Xaml.Controls.MenuFlyoutPresenter" ||
+            tn == L"Windows.UI.Xaml.Controls.FlyoutPresenter") {
+            StyleFlyoutTemplateChildren(el, rendererAlive, &outEntry.auxClearEls);
+            outEntry.kind = PANEL_START_FLYOUT;
+            outEntry.priority = 90;
+            outEntry.isOuterCanvas = true;
+            outEntry.isMenuFlyout = (tn == L"Windows.UI.Xaml.Controls.MenuFlyoutPresenter");
+            StyleCanvasForRendererState(el, PANEL_START_FLYOUT, rendererAlive);
+            BridgeLog(L"Matched Start FlyoutPresenter type='%s' name='%s' aux=%zu",
+                      tn.c_str(), n.c_str(), outEntry.auxClearEls.size());
+            return true;
         }
         if (n == L"AcrylicBorder") {
             outEntry.kind = PANEL_START;
@@ -823,7 +1040,8 @@ static bool StyleAndCheckTrack(wux::FrameworkElement const& el, TrackedEntry& ou
             StyleCanvasForRendererState(el, PANEL_SEARCH, rendererAlive);
             return true;
         }
-        if (tn == L"Windows.UI.Xaml.Controls.Border" && HasAncestorName(el, L"Root", 1)) {
+        if (tn == L"Windows.UI.Xaml.Controls.Border" && HasAncestorName(el, L"Root", 1) &&
+            !HasAncestorTypeContains(el, L"FlyoutPresenter", 8)) {
             outEntry.kind = PANEL_START;
             outEntry.priority = 40;
             outEntry.isOuterCanvas = true;
@@ -1097,8 +1315,409 @@ static float ReadCornerRadiusDip(wux::FrameworkElement const& el, uint32_t kind)
             double r = g.CornerRadius().TopLeft;
             if (r > 0.5) return static_cast<float>(r);
         }
+        if (auto c = el.try_as<wuxc::Control>()) {
+            double r = c.CornerRadius().TopLeft;
+            if (r > 0.5) return static_cast<float>(r);
+        }
     } catch (...) {}
     return static_cast<float>(DefaultRadiusForKind(kind));
+}
+
+static bool SameComObject(wf::IInspectable const& a, wf::IInspectable const& b) {
+    if (!a || !b) return false;
+    if (winrt::get_abi(a) == winrt::get_abi(b)) return true;
+    winrt::com_ptr<IUnknown> ua, ub;
+    reinterpret_cast<IUnknown*>(winrt::get_abi(a))->QueryInterface(IID_IUnknown, ua.put_void());
+    reinterpret_cast<IUnknown*>(winrt::get_abi(b))->QueryInterface(IID_IUnknown, ub.put_void());
+    return ua && ub && ua.get() == ub.get();
+}
+
+static bool IsElementInOpenPopup(wux::FrameworkElement const& el, wux::XamlRoot const& xr,
+                                 bool& outHasPopup, bool& outConstrainedToRoot) {
+    outHasPopup = false;
+    outConstrainedToRoot = true;
+    if (!el) return false;
+    wf::Collections::IVectorView<wuxcp::Popup> popups{nullptr};
+    try {
+        if (xr) popups = wuxm::VisualTreeHelper::GetOpenPopupsForXamlRoot(xr);
+    } catch (...) {}
+    try {
+        if (!popups || popups.Size() == 0) {
+            if (auto wnd = wux::Window::Current()) {
+                popups = wuxm::VisualTreeHelper::GetOpenPopups(wnd);
+            }
+        }
+    } catch (...) {}
+    if (!popups || popups.Size() == 0) return false;
+
+    std::vector<wuxcp::Popup> openPopups;
+    std::vector<wux::UIElement> openChildren;
+    try {
+        uint32_t cnt = popups.Size();
+        for (uint32_t i = 0; i < cnt; ++i) {
+            auto pop = popups.GetAt(i);
+            if (!pop) continue;
+            bool isOpen = false;
+            try { isOpen = pop.IsOpen(); } catch (...) {}
+            if (!isOpen) continue;
+            auto ch = pop.Child();
+            if (!ch) continue;
+            openPopups.push_back(pop);
+            openChildren.push_back(ch);
+        }
+    } catch (...) {}
+    if (openPopups.empty()) return false;
+
+    try {
+        wux::DependencyObject cur = el;
+        for (int depth = 0; depth < 12 && cur; ++depth) {
+            for (size_t i = 0; i < openChildren.size(); ++i) {
+                if (SameComObject(cur, openChildren[i])) {
+                    outHasPopup = true;
+                    try {
+                        outConstrainedToRoot = openPopups[i].ShouldConstrainToRootBounds();
+                    } catch (...) {
+                        outConstrainedToRoot = true;
+                    }
+                    return true;
+                }
+            }
+            cur = wuxm::VisualTreeHelper::GetParent(cur);
+        }
+    } catch (...) {}
+    return false;
+}
+
+static bool ResolveWindowedPopupHostAndRect(
+    DWORD tid, HWND coreOrOwnerHwnd, HWND originHwnd,
+    wf::Rect rootRect, double scale, bool requireWindowedPopup,
+    HWND& outRootHwnd, int32_t& outL, int32_t& outT, int32_t& outR, int32_t& outB) {
+    outRootHwnd = coreOrOwnerHwnd;
+    POINT origin{0, 0};
+    ClientToScreen(originHwnd ? originHwnd : coreOrOwnerHwnd, &origin);
+    double coreL = origin.x + rootRect.X * scale;
+    double coreT = origin.y + rootRect.Y * scale;
+    double coreR = origin.x + (rootRect.X + rootRect.Width) * scale;
+    double coreB = origin.y + (rootRect.Y + rootRect.Height) * scale;
+    double ew = coreR - coreL;
+    double eh = coreB - coreT;
+
+    struct PopupCand {
+        HWND hwnd;
+        RECT rect;
+        int mode; // 1 = core coords inside popup, 2 = popup-local coords
+        int areaDiff;
+    };
+    struct EnumCtx {
+        double coreL, coreT, coreR, coreB, ew, eh, scale;
+        wf::Rect rootRect;
+        std::vector<PopupCand> cands;
+    } ctx{coreL, coreT, coreR, coreB, ew, eh, scale, rootRect, {}};
+
+    EnumThreadWindows(
+        tid,
+        [](HWND h, LPARAM lp) -> BOOL {
+            auto* c = reinterpret_cast<EnumCtx*>(lp);
+            if (!IsWindowVisibleUncloaked(h)) return TRUE;
+            wchar_t cls[128]{};
+            if (!GetClassNameW(h, cls, ARRAYSIZE(cls))) return TRUE;
+            if (_wcsicmp(cls, L"Xaml_WindowedPopupClass") != 0) return TRUE;
+            RECT pr{};
+            if (!GetWindowRect(h, &pr)) return TRUE;
+            double pw = static_cast<double>(pr.right - pr.left);
+            double ph = static_cast<double>(pr.bottom - pr.top);
+            if (pw < c->ew - 8.0 || ph < c->eh - 8.0 ||
+                pw > c->ew + 128.0 * c->scale || ph > c->eh + 128.0 * c->scale) {
+                return TRUE;
+            }
+            int mode = 0;
+            if (c->coreL >= pr.left - 16.0 && c->coreR <= pr.right + 16.0 &&
+                c->coreT >= pr.top - 16.0 && c->coreB <= pr.bottom + 16.0) {
+                mode = 1;
+            } else if (c->rootRect.X >= -8.0 && c->rootRect.Y >= -8.0 &&
+                       (c->rootRect.X + c->rootRect.Width) * c->scale <= pw + 16.0 &&
+                       (c->rootRect.Y + c->rootRect.Height) * c->scale <= ph + 16.0) {
+                mode = 2;
+            }
+            if (mode != 0) {
+                int diff = static_cast<int>(std::lround(std::fabs(pw - c->ew) + std::fabs(ph - c->eh)));
+                c->cands.push_back(PopupCand{h, pr, mode, diff});
+            }
+            return TRUE;
+        },
+        reinterpret_cast<LPARAM>(&ctx));
+
+    if (!ctx.cands.empty()) {
+        std::sort(ctx.cands.begin(), ctx.cands.end(), [](const PopupCand& a, const PopupCand& b) {
+            if (a.mode != b.mode) return a.mode < b.mode;
+            return a.areaDiff < b.areaDiff;
+        });
+        const auto& best = ctx.cands[0];
+        outRootHwnd = best.hwnd;
+        if (best.mode == 1) {
+            outL = static_cast<int32_t>(std::lround(coreL));
+            outT = static_cast<int32_t>(std::lround(coreT));
+            outR = static_cast<int32_t>(std::lround(coreR));
+            outB = static_cast<int32_t>(std::lround(coreB));
+        } else {
+            POINT po{0, 0};
+            ClientToScreen(best.hwnd, &po);
+            outL = static_cast<int32_t>(std::lround(po.x + rootRect.X * scale));
+            outT = static_cast<int32_t>(std::lround(po.y + rootRect.Y * scale));
+            outR = static_cast<int32_t>(std::lround(po.x + (rootRect.X + rootRect.Width) * scale));
+            outB = static_cast<int32_t>(std::lround(po.y + (rootRect.Y + rootRect.Height) * scale));
+        }
+        return true;
+    }
+
+    if (requireWindowedPopup) {
+        outRootHwnd = nullptr;
+        return false;
+    }
+    outRootHwnd = coreOrOwnerHwnd;
+    outL = static_cast<int32_t>(std::lround(coreL));
+    outT = static_cast<int32_t>(std::lround(coreT));
+    outR = static_cast<int32_t>(std::lround(coreR));
+    outB = static_cast<int32_t>(std::lround(coreB));
+    return true;
+}
+
+static HWND ResolveInputSwitcherHostHwnd(DWORD tid, double expectedW, double expectedH, HWND& outOriginHwnd) {
+    outOriginHwnd = nullptr;
+    struct Ctx {
+        DWORD selfPid;
+        double ew, eh;
+        HWND best = nullptr;
+        int bestScore = 0;
+        bool bestIsPopup = false;
+    } ctx{GetCurrentProcessId(), expectedW, expectedH};
+
+    auto evalWindow = [](HWND h, LPARAM lp) -> BOOL {
+        auto* c = reinterpret_cast<Ctx*>(lp);
+        DWORD pid = 0;
+        if (!GetWindowThreadProcessId(h, &pid) || pid != c->selfPid) return TRUE;
+        if (!IsWindowVisibleUncloaked(h)) return TRUE;
+        wchar_t cls[128]{};
+        if (!GetClassNameW(h, cls, ARRAYSIZE(cls))) return TRUE;
+        if (_wcsicmp(cls, L"Shell_TrayWnd") == 0 ||
+            _wcsicmp(cls, L"TopLevelWindowForOverflowXamlIsland") == 0) {
+            return TRUE;
+        }
+        int score = 0;
+        bool isPopup = false;
+        if (_wcsicmp(cls, L"Shell_InputSwitchTopLevelWindow") == 0) score = 300;
+        else if (_wcsicmp(cls, L"XamlExplorerHostIslandWindow") == 0) score = 200;
+        else if (_wcsicmp(cls, L"Xaml_WindowedPopupClass") == 0) { score = 150; isPopup = true; }
+        else return TRUE;
+        RECT r{};
+        if (!GetWindowRect(h, &r)) return TRUE;
+        int rw = r.right - r.left;
+        int rh = r.bottom - r.top;
+        if (rw < 80 || rh < 80) return TRUE;
+        if (c->ew > 1.0 && c->eh > 1.0 &&
+            std::fabs(rw - c->ew) <= 32.0 && std::fabs(rh - c->eh) <= 32.0) {
+            score += 200;
+        }
+        if (score > c->bestScore) {
+            c->bestScore = score;
+            c->best = h;
+            c->bestIsPopup = isPopup;
+        }
+        return TRUE;
+    };
+
+    EnumThreadWindows(tid, evalWindow, reinterpret_cast<LPARAM>(&ctx));
+    if (!ctx.best) {
+        EnumWindows(evalWindow, reinterpret_cast<LPARAM>(&ctx));
+    }
+    if (ctx.best) {
+        outOriginHwnd = ctx.bestIsPopup ? ctx.best : FindIslandChildOrigin(ctx.best);
+    }
+    return ctx.best;
+}
+
+// {0657AF73-53FD-47CF-84FF-C8492D2A80A3}
+struct IGeometrySource2DInteropLocal : IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE GetGeometry(ID2D1Geometry** value) = 0;
+    virtual HRESULT STDMETHODCALLTYPE TryGetGeometryUsingFactory(ID2D1Factory* factory, ID2D1Geometry** value) = 0;
+};
+
+namespace winrt::impl {
+template <> inline constexpr guid guid_v<::IGeometrySource2DInteropLocal>{
+    0x0657AF73, 0x53FD, 0x47CF, {0x84, 0xFF, 0xC8, 0x49, 0x2D, 0x2A, 0x80, 0xA3}
+};
+}
+
+using PFN_D2D1CreateFactoryLocal = HRESULT(WINAPI*)(D2D1_FACTORY_TYPE, REFIID, const D2D1_FACTORY_OPTIONS*, void**);
+
+static ID2D1Factory* GetThreadLocalD2D1Factory() {
+    thread_local winrt::com_ptr<ID2D1Factory> s_factory;
+    if (!s_factory) {
+        static PFN_D2D1CreateFactoryLocal s_create = []() -> PFN_D2D1CreateFactoryLocal {
+            HMODULE d2d = LoadLibraryExW(L"d2d1.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+            return d2d ? reinterpret_cast<PFN_D2D1CreateFactoryLocal>(GetProcAddress(d2d, "D2D1CreateFactory")) : nullptr;
+        }();
+        if (s_create) {
+            s_create(D2D1_FACTORY_TYPE_SINGLE_THREADED, __uuidof(ID2D1Factory), nullptr, s_factory.put_void());
+        }
+    }
+    return s_factory.get();
+}
+
+struct CutoutGeometrySource : winrt::implements<CutoutGeometrySource, wg::IGeometrySource2D, IGeometrySource2DInteropLocal, winrt::non_agile> {
+    std::vector<D2D1_ROUNDED_RECT> cutouts;
+
+    explicit CutoutGeometrySource(std::vector<D2D1_ROUNDED_RECT> rects)
+        : cutouts(std::move(rects)) {}
+
+    HRESULT BuildGeometry(ID2D1Factory* factory, ID2D1Geometry** out) {
+        if (!factory || !out) return E_POINTER;
+        *out = nullptr;
+        D2D1_RECT_F outer{-2000.0f, -2000.0f, 10000.0f, 10000.0f};
+        winrt::com_ptr<ID2D1RectangleGeometry> outerGeom;
+        HRESULT hr = factory->CreateRectangleGeometry(&outer, outerGeom.put());
+        if (FAILED(hr) || !outerGeom) return hr;
+
+        winrt::com_ptr<ID2D1Geometry> cur = outerGeom.as<ID2D1Geometry>();
+        for (const auto& rr : cutouts) {
+            winrt::com_ptr<ID2D1RoundedRectangleGeometry> rrGeom;
+            hr = factory->CreateRoundedRectangleGeometry(&rr, rrGeom.put());
+            if (FAILED(hr) || !rrGeom) return hr;
+
+            winrt::com_ptr<ID2D1PathGeometry> pathGeom;
+            hr = factory->CreatePathGeometry(pathGeom.put());
+            if (FAILED(hr) || !pathGeom) return hr;
+
+            winrt::com_ptr<ID2D1GeometrySink> sink;
+            hr = pathGeom->Open(sink.put());
+            if (FAILED(hr) || !sink) return hr;
+
+            hr = cur->CombineWithGeometry(rrGeom.get(), D2D1_COMBINE_MODE_EXCLUDE, nullptr,
+                                          D2D1_DEFAULT_FLATTENING_TOLERANCE, sink.get());
+            HRESULT closeHr = sink->Close();
+            if (FAILED(hr)) return hr;
+            if (FAILED(closeHr)) return closeHr;
+            cur = pathGeom.as<ID2D1Geometry>();
+        }
+        cur.copy_to(out);
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE GetGeometry(ID2D1Geometry** value) override {
+        return BuildGeometry(GetThreadLocalD2D1Factory(), value);
+    }
+
+    HRESULT STDMETHODCALLTYPE TryGetGeometryUsingFactory(ID2D1Factory* factory, ID2D1Geometry** value) override {
+        if (factory) return BuildGeometry(factory, value);
+        return GetGeometry(value);
+    }
+};
+
+struct StartClipCache {
+    winrt::weak_ref<wux::UIElement> weakContent;
+    std::vector<D2D1_ROUNDED_RECT> lastRects;
+    bool active = false;
+};
+
+static StartClipCache& GetStartClipCache() {
+    thread_local StartClipCache s_cache;
+    return s_cache;
+}
+
+static void ClearStartMenuFlyoutClip() {
+    auto& cache = GetStartClipCache();
+    if (!cache.active && cache.lastRects.empty()) return;
+    try {
+        wux::UIElement content{nullptr};
+        if (auto c = cache.weakContent.get()) {
+            content = c;
+        } else if (auto wnd = wux::Window::Current()) {
+            content = wnd.Content();
+        }
+        if (content) {
+            if (auto vis = wuxh::ElementCompositionPreview::GetElementVisual(content)) {
+                vis.Clip(nullptr);
+            }
+        }
+    } catch (...) {}
+    cache.lastRects.clear();
+    cache.weakContent = nullptr;
+    cache.active = false;
+}
+
+static void UpdateStartMenuFlyoutClip(const std::vector<PanelCard>& flyouts, HWND coreHwnd, double scale) {
+    if (flyouts.empty() || !coreHwnd || !IsWindow(coreHwnd) || scale <= 0.1) {
+        ClearStartMenuFlyoutClip();
+        return;
+    }
+    try {
+        auto wnd = wux::Window::Current();
+        if (!wnd) return;
+        auto content = wnd.Content();
+        if (!content) return;
+        auto vis = wuxh::ElementCompositionPreview::GetElementVisual(content);
+        if (!vis) return;
+
+        POINT coreOrigin{0, 0};
+        ClientToScreen(coreHwnd, &coreOrigin);
+        wf::Point contentOff{0.0f, 0.0f};
+        try {
+            contentOff = content.TransformToVisual(nullptr).TransformPoint({0.0f, 0.0f});
+        } catch (...) {}
+
+        auto q25 = [](double v) -> float {
+            return static_cast<float>(std::lround(v * 4.0) * 0.25);
+        };
+        std::vector<D2D1_ROUNDED_RECT> rects;
+        rects.reserve(flyouts.size());
+        for (const auto& fc : flyouts) {
+            D2D1_ROUNDED_RECT rr{};
+            rr.rect.left   = q25((fc.left   - coreOrigin.x) / scale - contentOff.X);
+            rr.rect.top    = q25((fc.top    - coreOrigin.y) / scale - contentOff.Y);
+            rr.rect.right  = q25((fc.right  - coreOrigin.x) / scale - contentOff.X);
+            rr.rect.bottom = q25((fc.bottom - coreOrigin.y) / scale - contentOff.Y);
+            float rad = q25(fc.cornerRadiusPx / scale);
+            rr.radiusX = rad;
+            rr.radiusY = rad;
+            if (rr.rect.right > rr.rect.left + 1.0f && rr.rect.bottom > rr.rect.top + 1.0f) {
+                rects.push_back(rr);
+            }
+        }
+        if (rects.empty()) {
+            ClearStartMenuFlyoutClip();
+            return;
+        }
+
+        auto& cache = GetStartClipCache();
+        if (cache.active && cache.lastRects.size() == rects.size()) {
+            auto prevContent = cache.weakContent.get();
+            if (prevContent && SameComObject(prevContent, content)) {
+                bool same = true;
+                for (size_t i = 0; i < rects.size(); ++i) {
+                    const auto& a = cache.lastRects[i];
+                    const auto& b = rects[i];
+                    if (a.rect.left != b.rect.left || a.rect.top != b.rect.top ||
+                        a.rect.right != b.rect.right || a.rect.bottom != b.rect.bottom ||
+                        a.radiusX != b.radiusX || a.radiusY != b.radiusY) {
+                        same = false;
+                        break;
+                    }
+                }
+                if (same) return;
+            }
+        }
+
+        auto src = winrt::make<CutoutGeometrySource>(rects);
+        wucp::CompositionPath path(src);
+        auto comp = vis.Compositor();
+        auto pathGeom = comp.CreatePathGeometry(path);
+        auto clip = comp.CreateGeometricClip(pathGeom);
+        vis.Clip(clip);
+
+        cache.weakContent = TryMakeWeak(content);
+        cache.lastRects = std::move(rects);
+        cache.active = true;
+    } catch (...) {}
 }
 
 static bool RectContains(const PanelCard& outer, const PanelCard& inner) {
@@ -1275,6 +1894,7 @@ static void MergeAndPublishAllThreads(bool rendererAlive, bool snapMode) {
             std::lock_guard<std::mutex> tsLock(g_threadStatesMutex);
             g_threadStates.clear();
         }
+        s_lastSentPopups.clear();
         RestoreAllAffinities();
         PublishCards({});
         return;
@@ -1334,10 +1954,594 @@ static void MergeAndPublishAllThreads(bool rendererAlive, bool snapMode) {
     bool wantExclude = g_excludeFromCapture.load() && !snapMode;
     UpdateAffinitiesForActiveHwnds(mergedRoots, wantExclude, true);
     PublishCards(outCards);
+    NotifyRendererIfPopupChangedLocked(outCards);
+}
+
+struct KeyframePt {
+    double timeSec = 0.0;
+    double value = 0.0;
+    bool discrete = false;
+    bool hasSpline = false;
+    double c1x = 0.0, c1y = 0.0, c2x = 1.0, c2y = 1.0;
+};
+
+static double EvalCubicBezier1D(double u, double p1, double p2) {
+    double inv = 1.0 - u;
+    return 3.0 * inv * inv * u * p1 + 3.0 * inv * u * u * p2 + u * u * u;
+}
+
+static double EvalKeySpline(double t, double c1x, double c1y, double c2x, double c2y) {
+    t = (std::clamp)(t, 0.0, 1.0);
+    double lo = 0.0, hi = 1.0;
+    double u = t;
+    for (int i = 0; i < 8; ++i) {
+        u = 0.5 * (lo + hi);
+        double x = EvalCubicBezier1D(u, c1x, c2x);
+        if (x < t) lo = u;
+        else hi = u;
+    }
+    return (std::clamp)(EvalCubicBezier1D(u, c1y, c2y), 0.0, 1.0);
+}
+
+struct KeyframeTrack {
+    std::vector<KeyframePt> pts;
+
+    void Clear() { pts.clear(); }
+    bool Empty() const { return pts.empty(); }
+
+    void Sort() {
+        std::sort(pts.begin(), pts.end(), [](const KeyframePt& a, const KeyframePt& b) {
+            return a.timeSec < b.timeSec;
+        });
+    }
+
+    double Evaluate(double tSec, double fallback) const {
+        if (pts.empty()) return fallback;
+        if (tSec <= pts.front().timeSec) return pts.front().value;
+        if (tSec >= pts.back().timeSec) return pts.back().value;
+        for (size_t i = 1; i < pts.size(); ++i) {
+            const auto& a = pts[i - 1];
+            const auto& b = pts[i];
+            if (tSec <= b.timeSec) {
+                if (b.discrete) return a.value;
+                double span = b.timeSec - a.timeSec;
+                if (span <= 1e-6) return b.value;
+                double f = (tSec - a.timeSec) / span;
+                if (b.hasSpline) {
+                    f = EvalKeySpline(f, b.c1x, b.c1y, b.c2x, b.c2y);
+                }
+                return a.value + (b.value - a.value) * f;
+            }
+        }
+        return pts.back().value;
+    }
+};
+
+struct ToastAnimProfile {
+    KeyframeTrack scaleX;
+    KeyframeTrack scaleY;
+    KeyframeTrack translateX;
+    KeyframeTrack translateY;
+    KeyframeTrack opacity;
+    double totalDurationSec = 0.0;
+
+    void Clear() {
+        scaleX.Clear();
+        scaleY.Clear();
+        translateX.Clear();
+        translateY.Clear();
+        opacity.Clear();
+        totalDurationSec = 0.0;
+    }
+
+    bool HasAnyTrack() const {
+        return !scaleX.Empty() || !scaleY.Empty() || !translateX.Empty() ||
+               !translateY.Empty() || !opacity.Empty();
+    }
+};
+
+struct ToastAnimState {
+    std::mutex mtx; // Strict leaf lock (never acquire g_trackedMutex while holding mtx)
+    winrt::weak_ref<wux::FrameworkElement> weakMainGrid;
+    winrt::weak_ref<wux::FrameworkElement> weakFlexView;
+    std::wstring stateName;
+    ToastAnimProfile profile;
+    int64_t stateStartQpc = 0;
+    int64_t qpcFreq = 0;
+    bool isPressed = false;
+    bool isReleasing = false;
+    bool isExiting = false;
+    bool exitCompleted = false;
+    uint64_t exitCompletedMs = 0;
+    double curSx = 1.0, curSy = 1.0, curTx = 0.0, curTy = 0.0, curOp = 1.0;
+    bool hasRestRect = false;
+    double restL = 0.0, restT = 0.0, restR = 0.0, restB = 0.0;
+    float restRadiusPx = 30.0f;
+    double restScale = 1.0;
+    bool wasVisible = false;
+    uint64_t lastVisibleMs = 0;
+    uint64_t lastPointerMs = 0;
+    winrt::weak_ref<wuxa::Storyboard> weakActiveSb;
+    bool attached = false;
+};
+
+static int64_t QueryQpcNow(int64_t& freqOut) {
+    if (freqOut <= 0) {
+        LARGE_INTEGER f{};
+        QueryPerformanceFrequency(&f);
+        freqOut = f.QuadPart > 0 ? f.QuadPart : 10000000LL;
+    }
+    LARGE_INTEGER now{};
+    QueryPerformanceCounter(&now);
+    return now.QuadPart;
+}
+
+static bool ExtractProfileFromStoryboard(wuxa::Storyboard const& sb, ToastAnimProfile& out) {
+    out.Clear();
+    if (!sb) return false;
+    double maxDur = 0.0;
+    try {
+        auto children = sb.Children();
+        for (auto const& tl : children) {
+            if (!tl) continue;
+            std::wstring prop;
+            try { prop = wuxa::Storyboard::GetTargetProperty(tl).c_str(); } catch (...) { continue; }
+            KeyframeTrack* dst = nullptr;
+            double defVal = 0.0;
+            if (prop.find(L"ScaleX") != std::wstring::npos) { dst = &out.scaleX; defVal = 1.0; }
+            else if (prop.find(L"ScaleY") != std::wstring::npos) { dst = &out.scaleY; defVal = 1.0; }
+            else if (prop.find(L"TranslateX") != std::wstring::npos) { dst = &out.translateX; defVal = 0.0; }
+            else if (prop.find(L"TranslateY") != std::wstring::npos) { dst = &out.translateY; defVal = 0.0; }
+            else if (prop.find(L"Opacity") != std::wstring::npos) { dst = &out.opacity; defVal = 1.0; }
+            if (!dst) continue;
+
+            if (auto kfAnim = tl.try_as<wuxa::DoubleAnimationUsingKeyFrames>()) {
+                try {
+                    for (auto const& kf : kfAnim.KeyFrames()) {
+                        if (!kf) continue;
+                        KeyframePt pt{};
+                        pt.timeSec = static_cast<double>(kf.KeyTime().TimeSpan.count()) / 10000000.0;
+                        pt.value = kf.Value();
+                        if (kf.try_as<wuxa::DiscreteDoubleKeyFrame>()) {
+                            pt.discrete = true;
+                        } else if (auto skf = kf.try_as<wuxa::SplineDoubleKeyFrame>()) {
+                            if (auto ks = skf.KeySpline()) {
+                                auto p1 = ks.ControlPoint1();
+                                auto p2 = ks.ControlPoint2();
+                                pt.hasSpline = true;
+                                pt.c1x = p1.X; pt.c1y = p1.Y;
+                                pt.c2x = p2.X; pt.c2y = p2.Y;
+                            }
+                        }
+                        dst->pts.push_back(pt);
+                        if (pt.timeSec > maxDur) maxDur = pt.timeSec;
+                    }
+                } catch (...) {}
+            } else if (auto da = tl.try_as<wuxa::DoubleAnimation>()) {
+                try {
+                    double durSec = 0.0;
+                    auto d = da.Duration();
+                    if (d.Type == wux::DurationType::TimeSpan) {
+                        durSec = static_cast<double>(d.TimeSpan.count()) / 10000000.0;
+                    }
+                    double vFrom = defVal;
+                    double vTo = defVal;
+                    bool hasFrom = false, hasTo = false;
+                    if (auto f = da.From()) { vFrom = f.Value(); hasFrom = true; }
+                    if (auto t = da.To()) { vTo = t.Value(); hasTo = true; }
+                    if (hasFrom || hasTo) {
+                        KeyframePt p0{}; p0.timeSec = 0.0; p0.value = hasFrom ? vFrom : defVal;
+                        KeyframePt p1{}; p1.timeSec = durSec; p1.value = hasTo ? vTo : vFrom;
+                        dst->pts.push_back(p0);
+                        dst->pts.push_back(p1);
+                        if (durSec > maxDur) maxDur = durSec;
+                    }
+                } catch (...) {}
+            }
+        }
+    } catch (...) {}
+
+    out.scaleX.Sort();
+    out.scaleY.Sort();
+    out.translateX.Sort();
+    out.translateY.Sort();
+    out.opacity.Sort();
+    out.totalDurationSec = maxDur;
+    return out.HasAnyTrack() && maxDur > 0.001;
+}
+
+static ToastAnimProfile BuildFallbackToastProfile(
+    const std::wstring& stateName, double curSx, double curSy, double curTx, double curTy, double curOp) {
+    ToastAnimProfile p;
+    auto pushSpline = [](KeyframeTrack& tr, double t, double v) {
+        KeyframePt pt{};
+        pt.timeSec = t; pt.value = v;
+        pt.hasSpline = true; pt.c1x = 0.1; pt.c1y = 0.9; pt.c2x = 0.2; pt.c2y = 1.0;
+        tr.pts.push_back(pt);
+    };
+    auto pushLin = [](KeyframeTrack& tr, double t, double v) {
+        KeyframePt pt{}; pt.timeSec = t; pt.value = v;
+        tr.pts.push_back(pt);
+    };
+
+    if (stateName == L"Pressed") {
+        pushLin(p.scaleX, 0.0, curSx); pushSpline(p.scaleX, 0.10, 0.90);
+        pushLin(p.scaleY, 0.0, curSy); pushSpline(p.scaleY, 0.10, 0.90);
+        pushLin(p.translateX, 0.0, curTx);
+        pushLin(p.translateY, 0.0, curTy);
+        pushLin(p.opacity, 0.0, curOp > 0.05 ? curOp : 1.0);
+        p.totalDurationSec = 0.50;
+    } else if (stateName.rfind(L"Activated", 0) == 0) {
+        // Matches ElementStoryboardWin11.xaml (XBF #265): press/hold 0.90 then slide right +400 DIP
+        pushLin(p.scaleX, 0.0, curSx); pushSpline(p.scaleX, 0.333, 0.90);
+        pushLin(p.scaleY, 0.0, curSy); pushSpline(p.scaleY, 0.333, 0.90);
+        pushLin(p.translateX, 0.0, curTx); pushLin(p.translateX, 0.50, curTx); pushSpline(p.translateX, 0.667, 400.0);
+        pushLin(p.translateY, 0.0, curTy);
+        pushLin(p.opacity, 0.0, 1.0); pushLin(p.opacity, 0.58, 1.0); pushLin(p.opacity, 0.667, 0.0);
+        p.totalDurationSec = 0.68;
+    } else if (stateName == L"Dismissed" || stateName == L"Decayed") {
+        pushLin(p.scaleX, 0.0, curSx);
+        pushLin(p.scaleY, 0.0, curSy);
+        pushLin(p.translateX, 0.0, curTx); pushSpline(p.translateX, 0.167, 400.0);
+        pushLin(p.translateY, 0.0, curTy);
+        pushLin(p.opacity, 0.0, 1.0); pushLin(p.opacity, 0.12, 1.0); pushLin(p.opacity, 0.167, 0.0);
+        p.totalDurationSec = 0.18;
+    } else {
+        // Visible / Focused / Normal / Released / NotDragging / CancelingDrag
+        pushLin(p.scaleX, 0.0, curSx); pushSpline(p.scaleX, 0.14, 1.0);
+        pushLin(p.scaleY, 0.0, curSy); pushSpline(p.scaleY, 0.14, 1.0);
+        pushLin(p.translateX, 0.0, curTx); pushSpline(p.translateX, 0.18, 0.0);
+        pushLin(p.translateY, 0.0, curTy); pushSpline(p.translateY, 0.18, 0.0);
+        pushLin(p.opacity, 0.0, 1.0);
+        p.totalDurationSec = 0.18;
+    }
+    return p;
+}
+
+static wuxa::Storyboard LookupStoryboardInResources(wux::ResourceDictionary const& res, const std::wstring& key) {
+    if (!res) return nullptr;
+    try {
+        auto k = winrt::box_value(winrt::hstring(key));
+        if (res.HasKey(k)) {
+            if (auto sb = res.Lookup(k).try_as<wuxa::Storyboard>()) {
+                return sb;
+            }
+        }
+    } catch (...) {}
+    return nullptr;
+}
+
+static void EvalToastProfileLocked(ToastAnimState& st, double tSec,
+                                   double& outSx, double& outSy, double& outTx, double& outTy, double& outOp) {
+    outSx = st.profile.scaleX.Evaluate(tSec, st.curSx);
+    outSy = st.profile.scaleY.Evaluate(tSec, st.curSy);
+    outTx = st.profile.translateX.Evaluate(tSec, st.curTx);
+    outTy = st.profile.translateY.Evaluate(tSec, st.curTy);
+    outOp = (std::clamp)(st.profile.opacity.Evaluate(tSec, st.curOp), 0.0, 1.0);
+}
+
+static double GetToastElapsedSecLocked(ToastAnimState& st) {
+    try {
+        if (auto sb = st.weakActiveSb.get()) {
+            double sbSec = static_cast<double>(sb.GetCurrentTime().count()) / 10000000.0;
+            if (sbSec > 0.0 && sbSec < 5.0) return sbSec;
+        }
+    } catch (...) {}
+    int64_t now = QueryQpcNow(st.qpcFreq);
+    if (st.stateStartQpc <= 0 || now <= st.stateStartQpc) return 0.0;
+    return static_cast<double>(now - st.stateStartQpc) / static_cast<double>(st.qpcFreq);
+}
+
+static void ApplyToastStateTransition(
+    const std::shared_ptr<ToastAnimState>& anim,
+    const std::wstring& oldName,
+    const std::wstring& newName,
+    wuxa::Storyboard const& directSb,
+    wux::VisualStateGroup const& group) {
+    if (!anim || newName.empty()) return;
+
+    wuxa::Storyboard chosenSb{directSb};
+    if (!chosenSb && group) {
+        try {
+            for (auto const& tr : group.Transitions()) {
+                if (!tr) continue;
+                std::wstring to = tr.To().c_str();
+                std::wstring from = tr.From().c_str();
+                if (to == newName && (from.empty() || from == oldName)) {
+                    if (auto tsb = tr.Storyboard()) {
+                        chosenSb = tsb;
+                        break;
+                    }
+                }
+            }
+        } catch (...) {}
+    }
+    if (!chosenSb) {
+        std::wstring k1 = L"ToastStoryboard_" + newName;
+        std::wstring k2 = L"ElementStoryboard_" + newName;
+        auto tryDict = [&](wux::ResourceDictionary const& rd) {
+            if (!chosenSb) chosenSb = LookupStoryboardInResources(rd, k1);
+            if (!chosenSb) chosenSb = LookupStoryboardInResources(rd, k2);
+        };
+        try {
+            if (auto mg = anim->weakMainGrid.get()) tryDict(mg.Resources());
+        } catch (...) {}
+        try {
+            if (auto fv = anim->weakFlexView.get()) tryDict(fv.Resources());
+        } catch (...) {}
+        try {
+            if (auto app = wux::Application::Current()) tryDict(app.Resources());
+        } catch (...) {}
+    }
+
+    ToastAnimProfile extracted{};
+    bool hasExtracted = chosenSb && ExtractProfileFromStoryboard(chosenSb, extracted);
+
+    std::lock_guard<std::mutex> lock(anim->mtx);
+    // Snapshot current interpolated state before overwriting profile
+    if (anim->isPressed || anim->isReleasing || anim->isExiting) {
+        double tPrev = GetToastElapsedSecLocked(*anim);
+        EvalToastProfileLocked(*anim, tPrev, anim->curSx, anim->curSy, anim->curTx, anim->curTy, anim->curOp);
+    }
+
+    bool prevActive = anim->isPressed || std::fabs(anim->curSx - 1.0) > 0.005 || std::fabs(anim->curTx) > 0.5;
+    bool wasExiting = anim->isExiting || anim->exitCompleted;
+    std::wstring prevName = anim->stateName;
+    anim->stateName = newName;
+    anim->stateStartQpc = QueryQpcNow(anim->qpcFreq);
+    anim->weakActiveSb = hasExtracted ? TryMakeWeak(chosenSb) : nullptr;
+
+    if (hasExtracted) {
+        anim->profile = std::move(extracted);
+        // Prevent snap-up from pressed scale 0.90 -> 1.0 at t=0 of Activated*
+        if (newName.rfind(L"Activated", 0) == 0 && anim->curSx < 0.99) {
+            if (!anim->profile.scaleX.pts.empty() && anim->profile.scaleX.pts[0].timeSec <= 0.001) {
+                anim->profile.scaleX.pts[0].value = anim->curSx;
+            }
+            if (!anim->profile.scaleY.pts.empty() && anim->profile.scaleY.pts[0].timeSec <= 0.001) {
+                anim->profile.scaleY.pts[0].value = anim->curSy;
+            }
+        }
+    } else {
+        anim->profile = BuildFallbackToastProfile(
+            newName, anim->curSx, anim->curSy, anim->curTx, anim->curTy, anim->curOp);
+    }
+
+    if (newName == L"Appearing") {
+        anim->isPressed = false;
+        anim->isReleasing = false;
+        anim->isExiting = false;
+        anim->exitCompleted = false;
+        anim->exitCompletedMs = 0;
+        anim->curSx = anim->curSy = 1.0;
+        anim->curTx = anim->curTy = 0.0;
+        anim->curOp = 1.0;
+    } else if (newName == L"Pressed") {
+        if (!wasExiting) {
+            anim->isPressed = true;
+            anim->isReleasing = false;
+            anim->isExiting = false;
+            anim->exitCompleted = false;
+            anim->exitCompletedMs = 0;
+            anim->lastPointerMs = GetTickCount64();
+        }
+    } else if (newName.rfind(L"Activated", 0) == 0 || newName == L"Dismissed" || newName == L"Decayed") {
+        if (!anim->exitCompleted) {
+            anim->isPressed = false;
+            anim->isReleasing = false;
+            anim->isExiting = true;
+        }
+    } else if (wasExiting) {
+        // Suppress post-exit Reset/Normal/Visible while CoreWindow waits to cloak
+        anim->isPressed = false;
+        anim->isReleasing = false;
+        anim->isExiting = false;
+        anim->exitCompleted = true;
+        if (anim->exitCompletedMs == 0) anim->exitCompletedMs = GetTickCount64();
+    } else if (newName == L"Reset") {
+        anim->isPressed = false;
+        anim->isReleasing = false;
+        anim->isExiting = false;
+        anim->curSx = anim->curSy = 1.0;
+        anim->curTx = anim->curTy = 0.0;
+        anim->curOp = 1.0;
+    } else {
+        if (prevActive) {
+            anim->isPressed = false;
+            anim->isReleasing = true;
+            anim->isExiting = false;
+        } else {
+            anim->isPressed = false;
+            anim->isReleasing = false;
+            anim->isExiting = false;
+            anim->curSx = anim->curSy = 1.0;
+            anim->curTx = anim->curTy = 0.0;
+            anim->curOp = 1.0;
+        }
+    }
+    BridgeLog(L"ToastState '%s' -> '%s' hasSb=%d dur=%.3f",
+              prevName.c_str(), newName.c_str(), hasExtracted ? 1 : 0, anim->profile.totalDurationSec);
+}
+
+static void AttachToastAnimTracker(wux::FrameworkElement const& el, TrackedEntry& entry) {
+    if (g_target != ProcessTarget::ShellExperienceHost || entry.kind != PANEL_TOAST || !el) return;
+    if (entry.toastAnim) return;
+
+    auto anim = std::make_shared<ToastAnimState>();
+    anim->attached = true;
+    wux::FrameworkElement mainGrid{nullptr};
+    wux::FrameworkElement flexView{nullptr};
+    wux::VisualStateGroup stateMachine{nullptr};
+
+    try {
+        wux::DependencyObject cur = el;
+        for (int depth = 0; depth < 7 && cur; ++depth) {
+            if (auto fe = cur.try_as<wux::FrameworkElement>()) {
+                std::wstring nm = SafeGetName(fe);
+                std::wstring tn = SafeGetType(fe);
+                if (!mainGrid && nm == L"MainGrid") mainGrid = fe;
+                if (!flexView && tn.find(L"FlexibleToastView") != std::wstring::npos) flexView = fe;
+                if (!stateMachine) {
+                    try {
+                        auto groups = wux::VisualStateManager::GetVisualStateGroups(fe);
+                        for (auto const& g : groups) {
+                            if (g && g.Name() == L"StateMachine") {
+                                stateMachine = g;
+                                break;
+                            }
+                        }
+                    } catch (...) {}
+                }
+            }
+            cur = wuxm::VisualTreeHelper::GetParent(cur);
+        }
+    } catch (...) {}
+
+    anim->weakMainGrid = TryMakeWeak(mainGrid);
+    anim->weakFlexView = TryMakeWeak(flexView);
+
+    std::weak_ptr<ToastAnimState> weakAnim = anim;
+    if (stateMachine) {
+        auto weakGroup = TryMakeWeak(stateMachine);
+        try {
+            stateMachine.CurrentStateChanging([weakAnim, weakGroup](wf::IInspectable const&, wux::VisualStateChangedEventArgs const& args) {
+                auto a = weakAnim.lock();
+                if (!a || !args) return;
+                std::wstring oldN, newN;
+                wuxa::Storyboard sb{nullptr};
+                try { if (auto os = args.OldState()) oldN = os.Name().c_str(); } catch (...) {}
+                try {
+                    if (auto ns = args.NewState()) {
+                        newN = ns.Name().c_str();
+                        sb = ns.Storyboard();
+                    }
+                } catch (...) {}
+                ApplyToastStateTransition(a, oldN, newN, sb, weakGroup.get());
+            });
+        } catch (...) {}
+        try {
+            stateMachine.CurrentStateChanged([weakAnim, weakGroup](wf::IInspectable const&, wux::VisualStateChangedEventArgs const& args) {
+                auto a = weakAnim.lock();
+                if (!a || !args) return;
+                std::wstring oldN, newN;
+                wuxa::Storyboard sb{nullptr};
+                try { if (auto os = args.OldState()) oldN = os.Name().c_str(); } catch (...) {}
+                try {
+                    if (auto ns = args.NewState()) {
+                        newN = ns.Name().c_str();
+                        sb = ns.Storyboard();
+                    }
+                } catch (...) {}
+                bool needApply = false;
+                {
+                    std::lock_guard<std::mutex> lock(a->mtx);
+                    needApply = (a->stateName != newN);
+                }
+                if (needApply && !newN.empty()) {
+                    ApplyToastStateTransition(a, oldN, newN, sb, weakGroup.get());
+                }
+            });
+        } catch (...) {}
+    }
+
+    wux::FrameworkElement ptrTarget = mainGrid ? mainGrid : (flexView ? flexView : el);
+    if (ptrTarget) {
+        try {
+            auto onDown = wuxi::PointerEventHandler([weakAnim](wf::IInspectable const&, wuxi::PointerRoutedEventArgs const&) {
+                auto a = weakAnim.lock();
+                if (!a) return;
+                std::lock_guard<std::mutex> lock(a->mtx);
+                a->lastPointerMs = GetTickCount64();
+                if (!a->isPressed && !a->isExiting && !a->exitCompleted) {
+                    if (a->isReleasing) {
+                        double tPrev = GetToastElapsedSecLocked(*a);
+                        EvalToastProfileLocked(*a, tPrev, a->curSx, a->curSy, a->curTx, a->curTy, a->curOp);
+                    }
+                    a->stateName = L"Pressed";
+                    a->stateStartQpc = QueryQpcNow(a->qpcFreq);
+                    a->weakActiveSb = nullptr;
+                    a->profile = BuildFallbackToastProfile(L"Pressed", a->curSx, a->curSy, a->curTx, a->curTy, a->curOp);
+                    a->isPressed = true;
+                    a->isReleasing = false;
+                }
+            });
+            auto onUp = wuxi::PointerEventHandler([weakAnim](wf::IInspectable const&, wuxi::PointerRoutedEventArgs const&) {
+                auto a = weakAnim.lock();
+                if (!a) return;
+                std::lock_guard<std::mutex> lock(a->mtx);
+                a->lastPointerMs = GetTickCount64();
+                if (a->isPressed && !a->isExiting) {
+                    double tPrev = GetToastElapsedSecLocked(*a);
+                    EvalToastProfileLocked(*a, tPrev, a->curSx, a->curSy, a->curTx, a->curTy, a->curOp);
+                    a->stateName = L"Released";
+                    a->stateStartQpc = QueryQpcNow(a->qpcFreq);
+                    a->weakActiveSb = nullptr;
+                    a->profile = BuildFallbackToastProfile(L"Released", a->curSx, a->curSy, a->curTx, a->curTy, a->curOp);
+                    a->isPressed = false;
+                    a->isReleasing = true;
+                }
+            });
+            ptrTarget.AddHandler(wux::UIElement::PointerPressedEvent(), winrt::box_value(onDown), true);
+            ptrTarget.AddHandler(wux::UIElement::PointerReleasedEvent(), winrt::box_value(onUp), true);
+            ptrTarget.AddHandler(wux::UIElement::PointerCanceledEvent(), winrt::box_value(onUp), true);
+            ptrTarget.AddHandler(wux::UIElement::PointerCaptureLostEvent(), winrt::box_value(onUp), true);
+            ptrTarget.AddHandler(wux::UIElement::PointerExitedEvent(), winrt::box_value(onUp), true);
+        } catch (...) {}
+    }
+
+    BridgeLog(L"AttachToastAnimTracker mainGrid=%d flexView=%d stateMachine=%d",
+              mainGrid ? 1 : 0, flexView ? 1 : 0, stateMachine ? 1 : 0);
+    entry.toastAnim = std::move(anim);
+}
+
+static double ReadInputSwitcherAnimationMs() {
+    static std::mutex s_mtx;
+    static uint64_t s_lastReadMs = 0;
+    static double s_cachedMs = 88.0;
+    uint64_t now = GetTickCount64();
+    std::lock_guard<std::mutex> lock(s_mtx);
+    if (s_lastReadMs != 0 && (now - s_lastReadMs) < 5000) {
+        return s_cachedMs;
+    }
+    s_lastReadMs = now;
+    double val = 88.0; // Default from InputSwitch.dll (0x58)
+    HKEY hKey = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Keyboard Layout\\Toggle", 0, KEY_READ, &hKey) == ERROR_SUCCESS && hKey) {
+        DWORD type = 0;
+        DWORD dwVal = 0;
+        DWORD cb = sizeof(dwVal);
+        if (RegQueryValueExW(hKey, L"InputSwitcherAnimationTime", nullptr, &type,
+                             reinterpret_cast<LPBYTE>(&dwVal), &cb) == ERROR_SUCCESS &&
+            type == REG_DWORD && cb == sizeof(DWORD)) {
+            val = static_cast<double>(dwVal);
+        }
+        RegCloseKey(hKey);
+    }
+    s_cachedMs = (std::clamp)(val, 50.0, 300.0);
+    return s_cachedMs;
+}
+
+static int DetectTaskbarDockEdge(HWND refHwnd) {
+    HWND trayHwnd = FindWindowW(L"Shell_TrayWnd", nullptr);
+    if (!trayHwnd || !IsWindow(trayHwnd)) return 0;
+    RECT trayRect{};
+    if (!GetWindowRect(trayHwnd, &trayRect)) return 0;
+    HMONITOR hMon = MonitorFromWindow(refHwnd && IsWindow(refHwnd) ? refHwnd : trayHwnd, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoW(hMon, &mi)) return 0;
+    const RECT& mr = mi.rcMonitor;
+    int trayW = trayRect.right - trayRect.left;
+    int trayH = trayRect.bottom - trayRect.top;
+    if (trayW > trayH) {
+        return ((trayRect.top + trayRect.bottom) >= (mr.top + mr.bottom)) ? 0 : 1; // Bottom : Top
+    }
+    return ((trayRect.left + trayRect.right) < (mr.left + mr.right)) ? 2 : 3; // Left : Right
 }
 
 static void EvaluateAndPublish() {
     if (g_unloading.load()) return;
+    thread_local RECT g_lastStartCardRect{0, 0, 0, 0};
 
     bool snapMode = false;
     bool rendererAlive = IsRendererAliveAndSnap(snapMode);
@@ -1351,6 +2555,10 @@ static void EvaluateAndPublish() {
     }
 
     if (!rendererAlive) {
+        if (g_target == ProcessTarget::StartMenu) {
+            g_lastStartCardRect = RECT{0, 0, 0, 0};
+            ClearStartMenuFlyoutClip();
+        }
         MergeAndPublishAllThreads(false, snapMode);
         return;
     }
@@ -1416,6 +2624,22 @@ static void EvaluateAndPublish() {
                                 }
                             } catch (...) {}
                         }
+                    } else if (entry.kind == PANEL_INPUT_SWITCHER || entry.kind == PANEL_START_FLYOUT) {
+                        EnsureElementBrushArgb(el, 1, 0, 0, 0);
+                        ApplyBorderLine(el, 0.0, nullptr);
+                        ClearShadow(el);
+                        try { if (!el.IsHitTestVisible()) el.IsHitTestVisible(true); } catch (...) {}
+                        for (auto itAux = entry.auxClearEls.begin(); itAux != entry.auxClearEls.end();) {
+                            auto aux = itAux->get();
+                            if (!aux) { itAux = entry.auxClearEls.erase(itAux); continue; }
+                            EnsureElementBrushArgb(aux, 0, 0, 0, 0);
+                            ApplyBorderLine(aux, 0.0, nullptr);
+                            ClearShadow(aux);
+                            ++itAux;
+                        }
+                        if (entry.kind == PANEL_START_FLYOUT) {
+                            StyleFlyoutTemplateChildren(el, true, nullptr);
+                        }
                     } else {
                         if (auto b = el.try_as<wuxc::Border>()) {
                             if (auto sb = b.Background().try_as<wuxm::SolidColorBrush>()) {
@@ -1433,6 +2657,472 @@ static void EvaluateAndPublish() {
                     }
                 }
 
+                if (entry.kind == PANEL_TOAST && entry.toastAnim) {
+                    auto& anim = *entry.toastAnim;
+                    HWND originHwnd = nullptr;
+                    HWND rootHwnd = ResolveHostHwndForEntry(entry, originHwnd);
+                    DWORD cloaked = 0;
+                    bool hostValid = rootHwnd && IsWindow(rootHwnd) && IsWindowVisible(rootHwnd);
+                    if (hostValid) {
+                        DwmGetWindowAttribute(rootHwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked));
+                    }
+                    if (!hostValid || cloaked != 0) {
+                        {
+                            std::lock_guard<std::mutex> alock(anim.mtx);
+                            anim.isExiting = false;
+                            anim.exitCompleted = false;
+                            anim.exitCompletedMs = 0;
+                            anim.isPressed = false;
+                            anim.isReleasing = false;
+                            anim.hasRestRect = false;
+                            anim.wasVisible = false;
+                            anim.curSx = anim.curSy = 1.0;
+                            anim.curTx = anim.curTy = 0.0;
+                            anim.curOp = 1.0;
+                        }
+                        localRej |= (!hostValid) ? 0x0800 : 0x1000;
+                        continue;
+                    }
+
+                    auto xr = el.XamlRoot();
+                    double scale = 1.0;
+                    if (xr) {
+                        scale = xr.RasterizationScale();
+                        if (scale <= 0.1 || scale > 8.0) scale = 1.0;
+                    }
+                    bool visOk = (el.Visibility() != wux::Visibility::Collapsed);
+                    double aw = 0.0, ah = 0.0;
+                    float rawOpacity = 0.0f;
+                    bool hasRawRect = false;
+                    double rawL = 0.0, rawT = 0.0, rawR = 0.0, rawB = 0.0;
+                    if (visOk) {
+                        aw = el.ActualWidth();
+                        ah = el.ActualHeight();
+                        if (aw >= 36.0 && ah >= 36.0) {
+                            rawOpacity = ComputeEffectiveOpacity(el);
+                            auto ttv = el.TransformToVisual(nullptr);
+                            wf::Rect rr = ttv.TransformBounds({0.0f, 0.0f, static_cast<float>(aw), static_cast<float>(ah)});
+                            POINT origin{0, 0};
+                            ClientToScreen(originHwnd ? originHwnd : rootHwnd, &origin);
+                            rawL = origin.x + rr.X * scale;
+                            rawT = origin.y + rr.Y * scale;
+                            rawR = origin.x + (rr.X + rr.Width) * scale;
+                            rawB = origin.y + (rr.Y + rr.Height) * scale;
+                            if (rawR - rawL >= 24.0 && rawB - rawT >= 24.0) hasRawRect = true;
+                        }
+                    }
+
+                    uint64_t nowMs = GetTickCount64();
+                    double outL = rawL, outT = rawT, outR = rawR, outB = rawB;
+                    float outRad = ReadCornerRadiusDip(el, entry.kind) * static_cast<float>(scale);
+                    float outOp = rawOpacity;
+                    bool emit = false;
+
+                    {
+                        std::lock_guard<std::mutex> alock(anim.mtx);
+                        bool suppressed = false;
+                        if (anim.exitCompleted) {
+                            // Safety escape only if a new Toast reuses the slot without cloaking or Appearing
+                            if ((nowMs - anim.exitCompletedMs) > 350 && visOk && hasRawRect && rawOpacity > 0.5f &&
+                                (anim.stateName == L"Visible" || anim.stateName == L"Focused" || anim.stateName == L"Appearing")) {
+                                anim.exitCompleted = false;
+                                anim.exitCompletedMs = 0;
+                            } else {
+                                suppressed = true;
+                                localRej |= 0x2000;
+                            }
+                        }
+
+                        // Defeat instant-vanish when DComp opacity drops to 0 at t=0 of click/dismiss
+                        if (!suppressed && !anim.isExiting && anim.wasVisible && (nowMs - anim.lastVisibleMs) < 150 &&
+                            rawOpacity <= 0.01f && anim.hasRestRect) {
+                            bool recentClick = (nowMs - anim.lastPointerMs) < 600;
+                            std::wstring trig = recentClick ? L"Activated" : L"Dismissed";
+                            anim.stateName = trig;
+                            anim.stateStartQpc = QueryQpcNow(anim.qpcFreq);
+                            anim.weakActiveSb = nullptr;
+                            anim.profile = BuildFallbackToastProfile(
+                                trig, anim.curSx, anim.curSy, anim.curTx, anim.curTy, 1.0);
+                            anim.isExiting = true;
+                            anim.isPressed = false;
+                            anim.isReleasing = false;
+                            BridgeLog(L"ToastExit fallback triggered (%s, rawOp=%.2f)", trig.c_str(), rawOpacity);
+                        }
+
+                        if (suppressed) {
+                            // Keep suppressing empty post-exit glass card until CoreWindow cloaks
+                        } else if (anim.isExiting && anim.hasRestRect) {
+                            double elapsedSec = GetToastElapsedSecLocked(anim);
+                            if (elapsedSec >= anim.profile.totalDurationSec + 0.04) {
+                                anim.isExiting = false;
+                                anim.exitCompleted = true;
+                                anim.exitCompletedMs = nowMs;
+                                anim.wasVisible = false;
+                                anim.hasRestRect = false;
+                                localRej |= 0x2000;
+                            } else {
+                                double restW = anim.restR - anim.restL;
+                                double rawW = rawR - rawL;
+                                bool liveMoved = hasRawRect &&
+                                    (std::fabs(rawL - anim.restL) > 2.5 ||
+                                     (restW > 1.0 && std::fabs(rawW / restW - 1.0) > 0.01));
+                                double sx = 1.0, sy = 1.0, tx = 0.0, ty = 0.0, op = 1.0;
+                                EvalToastProfileLocked(anim, elapsedSec, sx, sy, tx, ty, op);
+                                anim.curSx = sx; anim.curSy = sy; anim.curTx = tx; anim.curTy = ty; anim.curOp = op;
+                                if (liveMoved) {
+                                    outL = rawL; outT = rawT; outR = rawR; outB = rawB;
+                                } else {
+                                    double cx = 0.5 * (anim.restL + anim.restR);
+                                    double cy = 0.5 * (anim.restT + anim.restB);
+                                    double hw = 0.5 * (anim.restR - anim.restL) * sx;
+                                    double hh = 0.5 * (anim.restB - anim.restT) * sy;
+                                    double dxPx = tx * anim.restScale;
+                                    double dyPx = ty * anim.restScale;
+                                    outL = cx - hw + dxPx;
+                                    outR = cx + hw + dxPx;
+                                    outT = cy - hh + dyPx;
+                                    outB = cy + hh + dyPx;
+                                }
+                                outRad = anim.restRadiusPx * static_cast<float>((std::min)(sx, sy));
+                                outOp = static_cast<float>(op);
+                                if (outOp <= 0.01f) {
+                                    anim.isExiting = false;
+                                    anim.exitCompleted = true;
+                                    anim.exitCompletedMs = nowMs;
+                                    anim.wasVisible = false;
+                                    anim.hasRestRect = false;
+                                    localRej |= 0x2000;
+                                } else {
+                                    emit = true;
+                                }
+                            }
+                        } else if (!visOk || aw < 36.0 || ah < 36.0) {
+                            localRej |= visOk ? 0x0200 : 0x0100;
+                        } else if (!xr) {
+                            localRej |= 0x0400;
+                        } else if (rawOpacity <= 0.01f || !hasRawRect) {
+                            localRej |= (rawOpacity <= 0.01f) ? 0x2000 : 0x0200;
+                        } else {
+                            anim.wasVisible = true;
+                            anim.lastVisibleMs = nowMs;
+                            if (anim.isPressed || anim.isReleasing) {
+                                double elapsedSec = GetToastElapsedSecLocked(anim);
+                                if (anim.isReleasing && elapsedSec >= anim.profile.totalDurationSec) {
+                                    anim.isReleasing = false;
+                                    anim.curSx = anim.curSy = 1.0;
+                                    anim.curTx = anim.curTy = 0.0;
+                                    anim.curOp = rawOpacity;
+                                    anim.restL = rawL; anim.restT = rawT; anim.restR = rawR; anim.restB = rawB;
+                                    anim.restRadiusPx = outRad;
+                                    anim.restScale = scale;
+                                    anim.hasRestRect = true;
+                                } else {
+                                    double sx = 1.0, sy = 1.0, tx = 0.0, ty = 0.0, op = 1.0;
+                                    EvalToastProfileLocked(anim, elapsedSec, sx, sy, tx, ty, op);
+                                    anim.curSx = sx; anim.curSy = sy; anim.curTx = tx; anim.curTy = ty;
+                                    double restW = anim.hasRestRect ? (anim.restR - anim.restL) : (rawR - rawL);
+                                    bool liveScaled = anim.hasRestRect && restW > 1.0 &&
+                                        std::fabs((rawR - rawL) / restW - 1.0) > 0.01;
+                                    if (!liveScaled) {
+                                        double baseL = anim.hasRestRect ? anim.restL : rawL;
+                                        double baseT = anim.hasRestRect ? anim.restT : rawT;
+                                        double baseR = anim.hasRestRect ? anim.restR : rawR;
+                                        double baseB = anim.hasRestRect ? anim.restB : rawB;
+                                        double cx = 0.5 * (baseL + baseR);
+                                        double cy = 0.5 * (baseT + baseB);
+                                        double hw = 0.5 * (baseR - baseL) * sx;
+                                        double hh = 0.5 * (baseB - baseT) * sy;
+                                        double dxPx = tx * (anim.hasRestRect ? anim.restScale : scale);
+                                        double dyPx = ty * (anim.hasRestRect ? anim.restScale : scale);
+                                        outL = cx - hw + dxPx;
+                                        outR = cx + hw + dxPx;
+                                        outT = cy - hh + dyPx;
+                                        outB = cy + hh + dyPx;
+                                        outRad = (anim.hasRestRect ? anim.restRadiusPx : outRad) *
+                                                 static_cast<float>((std::min)(sx, sy));
+                                    }
+                                }
+                            } else {
+                                anim.restL = rawL; anim.restT = rawT; anim.restR = rawR; anim.restB = rawB;
+                                anim.restRadiusPx = outRad;
+                                anim.restScale = scale;
+                                anim.hasRestRect = true;
+                                anim.curSx = anim.curSy = 1.0;
+                                anim.curTx = anim.curTy = 0.0;
+                                anim.curOp = rawOpacity;
+                            }
+                            outOp = rawOpacity;
+                            emit = true;
+                        }
+
+                        if (emit) {
+                            int32_t left = static_cast<int32_t>(std::lround(outL));
+                            int32_t top = static_cast<int32_t>(std::lround(outT));
+                            int32_t right = static_cast<int32_t>(std::lround(outR));
+                            int32_t bottom = static_cast<int32_t>(std::lround(outB));
+                            int vLeft = GetSystemMetrics(SM_XVIRTUALSCREEN);
+                            int vTop = GetSystemMetrics(SM_YVIRTUALSCREEN);
+                            int vRight = vLeft + GetSystemMetrics(SM_CXVIRTUALSCREEN);
+                            int vBottom = vTop + GetSystemMetrics(SM_CYVIRTUALSCREEN);
+                            if (right - left >= 24 && bottom - top >= 24 &&
+                                right > vLeft + 2 && left < vRight - 2 && bottom > vTop + 2 && top < vBottom - 2) {
+                                PanelCard card{};
+                                card.left = left;
+                                card.top = top;
+                                card.right = right;
+                                card.bottom = bottom;
+                                card.cornerRadiusPx = (std::max)(outRad, 4.0f);
+                                card.opacity = (std::clamp)(outOp, 0.0f, 1.0f);
+                                card.kind = entry.kind;
+                                card.flags = 1u;
+                                card.hostHwnd = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(rootHwnd));
+                                localCandidates.push_back(Candidate{card, entry.priority, rootHwnd});
+                            } else if (anim.isExiting && left >= vRight - 2) {
+                                anim.isExiting = false;
+                                anim.exitCompleted = true;
+                                anim.exitCompletedMs = nowMs;
+                                anim.wasVisible = false;
+                                anim.hasRestRect = false;
+                            }
+                        }
+                    }
+                    continue;
+                }
+
+                if (entry.kind == PANEL_START_FLYOUT || entry.kind == PANEL_INPUT_SWITCHER) {
+                    bool isLoaded = false;
+                    try { isLoaded = el.IsLoaded(); } catch (...) {}
+                    if (!isLoaded || el.Visibility() == wux::Visibility::Collapsed) {
+                        entry.flyoutAnim.Reset();
+                        localRej |= 0x0100;
+                        continue;
+                    }
+                    auto xr = el.XamlRoot();
+                    if (!xr) {
+                        entry.flyoutAnim.Reset();
+                        localRej |= 0x0400;
+                        continue;
+                    }
+                    double scale = xr.RasterizationScale();
+                    if (scale <= 0.1 || scale > 8.0) scale = 1.0;
+
+                    double aw = el.ActualWidth();
+                    double ah = el.ActualHeight();
+                    if (aw < 36.0 || ah < 36.0) {
+                        entry.flyoutAnim.Reset();
+                        localRej |= 0x0200;
+                        continue;
+                    }
+
+                    bool hasPopup = false;
+                    bool constrained = true;
+                    IsElementInOpenPopup(el, xr, hasPopup, constrained);
+                    if (entry.kind == PANEL_START_FLYOUT && !hasPopup) {
+                        entry.flyoutAnim.Reset();
+                        localRej |= 0x0800;
+                        continue;
+                    }
+
+                    auto ttv = el.TransformToVisual(nullptr);
+                    wf::Rect rootRect = ttv.TransformBounds({0.0f, 0.0f, static_cast<float>(aw), static_cast<float>(ah)});
+
+                    HWND rootHwnd = nullptr;
+                    HWND coreHwndForAnchor = nullptr;
+                    int32_t left = 0, top = 0, right = 0, bottom = 0;
+                    if (entry.kind == PANEL_START_FLYOUT) {
+                        HWND originHwnd = nullptr;
+                        HWND coreHwnd = ResolveHostHwndForEntry(entry, originHwnd);
+                        coreHwndForAnchor = coreHwnd;
+                        if (!coreHwnd || !IsWindow(coreHwnd)) {
+                            entry.flyoutAnim.Reset();
+                            localRej |= 0x0800;
+                            continue;
+                        }
+                        if (!ResolveWindowedPopupHostAndRect(
+                                entry.threadId, coreHwnd, originHwnd, rootRect, scale,
+                                /*requireWindowedPopup=*/!constrained,
+                                rootHwnd, left, top, right, bottom)) {
+                            entry.flyoutAnim.Reset();
+                            localRej |= 0x0800;
+                            continue;
+                        }
+                        if (!IsWindowVisibleUncloaked(rootHwnd)) {
+                            entry.flyoutAnim.Reset();
+                            localRej |= 0x1000;
+                            continue;
+                        }
+                    } else {
+                        if (hasPopup && !constrained) {
+                            HWND ownerOrigin = nullptr;
+                            HWND ownerHwnd = ResolveHostHwndForEntry(entry, ownerOrigin);
+                            if (!ResolveWindowedPopupHostAndRect(
+                                    entry.threadId, ownerHwnd, ownerOrigin, rootRect, scale,
+                                    /*requireWindowedPopup=*/true,
+                                    rootHwnd, left, top, right, bottom)) {
+                                rootHwnd = nullptr;
+                            }
+                        }
+                        if (!rootHwnd) {
+                            double ew = 0.0, eh = 0.0;
+                            try {
+                                auto xsz = xr.Size();
+                                ew = xsz.Width * scale;
+                                eh = xsz.Height * scale;
+                            } catch (...) {}
+                            HWND originHwnd = nullptr;
+                            rootHwnd = ResolveInputSwitcherHostHwnd(entry.threadId, ew, eh, originHwnd);
+                            if (!rootHwnd || !IsWindowVisibleUncloaked(rootHwnd)) {
+                                entry.flyoutAnim.Reset();
+                                localRej |= 0x0800;
+                                continue;
+                            }
+                            POINT origin{0, 0};
+                            ClientToScreen(originHwnd ? originHwnd : rootHwnd, &origin);
+                            left = static_cast<int32_t>(std::lround(origin.x + rootRect.X * scale));
+                            top = static_cast<int32_t>(std::lround(origin.y + rootRect.Y * scale));
+                            right = static_cast<int32_t>(std::lround(origin.x + (rootRect.X + rootRect.Width) * scale));
+                            bottom = static_cast<int32_t>(std::lround(origin.y + (rootRect.Y + rootRect.Height) * scale));
+                        }
+                    }
+
+                    if (right - left < 36 || bottom - top < 36) {
+                        entry.flyoutAnim.Reset();
+                        localRej |= 0x0200;
+                        continue;
+                    }
+
+                    if (!entry.flyoutAnim.active) {
+                        entry.flyoutAnim.active = true;
+                        entry.flyoutAnim.done = false;
+                        entry.flyoutAnim.startQpc = QueryQpcNow(entry.flyoutAnim.qpcFreq);
+                        if (entry.kind == PANEL_INPUT_SWITCHER) {
+                            entry.flyoutAnim.dockEdge = DetectTaskbarDockEdge(rootHwnd);
+                            entry.flyoutAnim.durMs = ReadInputSwitcherAnimationMs();
+                        } else {
+                            entry.flyoutAnim.durMs = entry.isMenuFlyout ? 240.0 : 150.0;
+                            RECT refRect{};
+                            bool haveRef = false;
+                            if (g_lastStartCardRect.bottom > g_lastStartCardRect.top) {
+                                refRect = g_lastStartCardRect;
+                                haveRef = true;
+                            } else if (coreHwndForAnchor && GetWindowRect(coreHwndForAnchor, &refRect) &&
+                                       refRect.bottom > refRect.top) {
+                                haveRef = true;
+                            } else {
+                                HMONITOR hm = MonitorFromWindow(rootHwnd, MONITOR_DEFAULTTONEAREST);
+                                MONITORINFO mi{};
+                                mi.cbSize = sizeof(mi);
+                                if (GetMonitorInfoW(hm, &mi)) {
+                                    refRect = mi.rcMonitor;
+                                    haveRef = true;
+                                }
+                            }
+                            if (haveRef) {
+                                int32_t flyCenterY = (top + bottom) / 2;
+                                int32_t refCenterY = (refRect.top + refRect.bottom) / 2;
+                                entry.flyoutAnim.anchorBottom = (flyCenterY >= refCenterY);
+                            } else {
+                                entry.flyoutAnim.anchorBottom = true;
+                            }
+                            entry.flyoutAnim.anchorResolved = true;
+                        }
+                    }
+
+                    int64_t nowQpc = QueryQpcNow(entry.flyoutAnim.qpcFreq);
+                    double elapsedMs = (entry.flyoutAnim.qpcFreq > 0)
+                        ? (static_cast<double>(nowQpc - entry.flyoutAnim.startQpc) * 1000.0 /
+                           static_cast<double>(entry.flyoutAnim.qpcFreq))
+                        : 1000.0;
+
+                    float baseOpacity = ComputeEffectiveOpacity(el);
+                    if (baseOpacity <= 0.01f) {
+                        if (entry.kind == PANEL_START_FLYOUT && elapsedMs < 60.0) {
+                            baseOpacity = 1.0f; // Bridge MenuPopupThemeTransition's 1-frame vis.Opacity=0 tick
+                        } else {
+                            localRej |= 0x2000;
+                            continue;
+                        }
+                    }
+
+                    if (!entry.flyoutAnim.done) {
+                        if (entry.kind == PANEL_INPUT_SWITCHER) {
+                            constexpr double kLeadInMs = 18.0;
+                            if (elapsedMs < kLeadInMs) continue;
+                            double animT = elapsedMs - kLeadInMs;
+                            double dur = (std::max)(entry.flyoutAnim.durMs, 50.0);
+                            double u = (std::clamp)(animT / dur, 0.0, 1.0);
+                            double ease = EvalKeySpline(u, 0.1, 0.9, 0.2, 1.0);
+                            if (entry.flyoutAnim.dockEdge == 0) {
+                                int32_t dy = static_cast<int32_t>(std::lround((1.0 - ease) * static_cast<double>(bottom - top)));
+                                top += dy;
+                            } else if (entry.flyoutAnim.dockEdge == 1) {
+                                int32_t dy = static_cast<int32_t>(std::lround((1.0 - ease) * static_cast<double>(bottom - top)));
+                                bottom -= dy;
+                            } else if (entry.flyoutAnim.dockEdge == 2) {
+                                int32_t dx = static_cast<int32_t>(std::lround((1.0 - ease) * static_cast<double>(right - left)));
+                                right -= dx;
+                            } else {
+                                int32_t dx = static_cast<int32_t>(std::lround((1.0 - ease) * static_cast<double>(right - left)));
+                                left += dx;
+                            }
+                            float opRamp = static_cast<float>((std::clamp)(animT / 35.0, 0.0, 1.0));
+                            baseOpacity *= opRamp;
+                            if (u >= 1.0) entry.flyoutAnim.done = true;
+                        } else {
+                            constexpr double kLeadInMs = 12.0;
+                            if (elapsedMs < kLeadInMs) continue;
+                            double animT = elapsedMs - kLeadInMs;
+                            double dur = (std::max)(entry.flyoutAnim.durMs, 80.0);
+                            double u = (std::clamp)(animT / dur, 0.0, 1.0);
+                            double ease = EvalKeySpline(u, 0.1, 0.9, 0.2, 1.0);
+                            if (entry.isMenuFlyout) {
+                                double h = static_cast<double>(bottom - top);
+                                double frac = 0.42 + 0.58 * ease;
+                                int32_t curH = static_cast<int32_t>(std::lround(h * frac));
+                                if (entry.flyoutAnim.anchorBottom) {
+                                    top = bottom - curH;
+                                } else {
+                                    bottom = top + curH;
+                                }
+                                baseOpacity *= static_cast<float>((std::clamp)(animT / 75.0, 0.0, 1.0));
+                            } else {
+                                int32_t dy = static_cast<int32_t>(std::lround((1.0 - ease) * 14.0 * scale)) *
+                                             (entry.flyoutAnim.anchorBottom ? 1 : -1);
+                                top += dy;
+                                bottom += dy;
+                                baseOpacity *= static_cast<float>((std::clamp)(animT / 65.0, 0.0, 1.0));
+                            }
+                            if (u >= 1.0) entry.flyoutAnim.done = true;
+                        }
+                    }
+
+                    if (right - left < 20 || bottom - top < 20 || baseOpacity <= 0.01f) {
+                        continue;
+                    }
+                    int vLeft = GetSystemMetrics(SM_XVIRTUALSCREEN);
+                    int vTop = GetSystemMetrics(SM_YVIRTUALSCREEN);
+                    int vRight = vLeft + GetSystemMetrics(SM_CXVIRTUALSCREEN);
+                    int vBottom = vTop + GetSystemMetrics(SM_CYVIRTUALSCREEN);
+                    if (right <= vLeft + 2 || left >= vRight - 2 || bottom <= vTop + 2 || top >= vBottom - 2) {
+                        localRej |= 0x4000;
+                        continue;
+                    }
+
+                    float maxRad = 0.5f * static_cast<float>((std::min)(right - left, bottom - top));
+                    PanelCard card{};
+                    card.left = left;
+                    card.top = top;
+                    card.right = right;
+                    card.bottom = bottom;
+                    card.cornerRadiusPx = (std::min)(ReadCornerRadiusDip(el, entry.kind) * static_cast<float>(scale), maxRad);
+                    card.opacity = baseOpacity;
+                    card.kind = entry.kind;
+                    card.flags = 1u;
+                    card.hostHwnd = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(rootHwnd));
+                    localCandidates.push_back(Candidate{card, entry.priority, rootHwnd});
+                    continue;
+                }
+
                 if (el.Visibility() == wux::Visibility::Collapsed) { localRej |= 0x0100; continue; }
                 auto xr = el.XamlRoot();
                 if (!xr) { localRej |= 0x0400; continue; }
@@ -1441,11 +3131,19 @@ static void EvaluateAndPublish() {
 
                 HWND originHwnd = nullptr;
                 HWND rootHwnd = ResolveHostHwndForEntry(entry, originHwnd);
-                if (!rootHwnd || !IsWindow(rootHwnd) || !IsWindowVisible(rootHwnd)) { localRej |= 0x0800; continue; }
+                if (!rootHwnd || !IsWindow(rootHwnd) || !IsWindowVisible(rootHwnd)) {
+                    if (entry.kind == PANEL_START) g_lastStartCardRect = RECT{0, 0, 0, 0};
+                    localRej |= 0x0800;
+                    continue;
+                }
 
                 DWORD cloaked = 0;
                 DwmGetWindowAttribute(rootHwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked));
-                if (cloaked != 0) { localRej |= 0x1000; continue; }
+                if (cloaked != 0) {
+                    if (entry.kind == PANEL_START) g_lastStartCardRect = RECT{0, 0, 0, 0};
+                    localRej |= 0x1000;
+                    continue;
+                }
 
                 if (entry.isDockRepeater) {
                     PanelCard dockCard{};
@@ -1495,6 +3193,9 @@ static void EvaluateAndPublish() {
                     continue;
                 }
 
+                if (entry.kind == PANEL_START) {
+                    g_lastStartCardRect = RECT{left, top, right, bottom};
+                }
                 PanelCard card{};
                 card.left = left;
                 card.top = top;
@@ -1540,6 +3241,50 @@ static void EvaluateAndPublish() {
         localCards.push_back(cand.card);
         localActiveRoots.insert(cand.rootHwnd);
         if (localCards.size() >= kMaxPanelCards) break;
+    }
+
+    if (g_target == ProcessTarget::StartMenu) {
+        std::vector<PanelCard> startFlyoutCards;
+        HWND startCoreHwnd = nullptr;
+        double startScale = 1.0;
+        for (const auto& c : localCards) {
+            if (c.kind == PANEL_START_FLYOUT) {
+                startFlyoutCards.push_back(c);
+            } else if ((c.kind == PANEL_START || c.kind == PANEL_SEARCH) && !startCoreHwnd) {
+                startCoreHwnd = reinterpret_cast<HWND>(static_cast<uintptr_t>(c.hostHwnd));
+            }
+        }
+        if (!startFlyoutCards.empty()) {
+            if (!startCoreHwnd) {
+                try {
+                    if (auto cw = wuc::CoreWindow::GetForCurrentThread()) {
+                        winrt::com_ptr<ICoreWindowInteropLocal> interop;
+                        if (SUCCEEDED(reinterpret_cast<IUnknown*>(winrt::get_abi(cw))
+                                          ->QueryInterface(IID_ICoreWindowInteropLocal, interop.put_void())) &&
+                            interop) {
+                            HWND h = nullptr;
+                            if (SUCCEEDED(interop->get_WindowHandle(&h)) && h && IsWindow(h)) {
+                                startCoreHwnd = GetAncestor(h, GA_ROOT);
+                                if (!startCoreHwnd) startCoreHwnd = h;
+                            }
+                        }
+                    }
+                } catch (...) {}
+            }
+            try {
+                if (auto wnd = wux::Window::Current()) {
+                    if (auto c = wnd.Content()) {
+                        if (auto xr = c.XamlRoot()) {
+                            double sc = xr.RasterizationScale();
+                            if (sc > 0.1 && sc <= 8.0) startScale = sc;
+                        }
+                    }
+                }
+            } catch (...) {}
+            UpdateStartMenuFlyoutClip(startFlyoutCards, startCoreHwnd, startScale);
+        } else {
+            ClearStartMenuFlyoutClip();
+        }
     }
 
     {
@@ -1596,6 +3341,7 @@ public:
                 if (SUCCEEDED(hr2)) {
                     g_diagFlags.fetch_or(kDiagTreeAdvised);
                     PublishCards({});
+                    NotifyRendererWake();
                     BridgeLog(L"AdviseVisualTreeChange S_OK");
                 } else {
                     BridgeLog(L"AdviseVisualTreeChange FAILED hr=0x%08X", static_cast<unsigned>(hr2));
@@ -1636,17 +3382,22 @@ private:
             if (SUCCEEDED(hr) && obj) {
                 if (auto el = obj.try_as<wux::FrameworkElement>()) {
                     TrackedEntry entry;
-                    if (StyleAndCheckTrack(el, entry)) {
-                        if (auto weak = TryMakeWeak(el)) {
+                    wux::FrameworkElement trackEl{nullptr};
+                    if (StyleAndCheckTrack(el, entry, trackEl)) {
+                        auto targetEl = trackEl ? trackEl : el;
+                        if (auto weak = TryMakeWeak(targetEl)) {
                             entry.weakEl = weak;
                             entry.threadId = GetCurrentThreadId();
+                            if (g_target == ProcessTarget::ShellExperienceHost && entry.kind == PANEL_TOAST) {
+                                AttachToastAnimTracker(targetEl, entry);
+                            }
                             {
                                 std::lock_guard<std::mutex> lock(g_trackedMutex);
                                 g_tracked[element.Handle] = std::move(entry);
                                 g_trackedCount.store(static_cast<uint32_t>(g_tracked.size()));
                             }
                             try {
-                                el.SizeChanged([](wf::IInspectable const&, wux::SizeChangedEventArgs const&) {
+                                targetEl.SizeChanged([](wf::IInspectable const&, wux::SizeChangedEventArgs const&) {
                                     EvaluateAndPublish();
                                 });
                             } catch (...) {}
@@ -1884,7 +3635,9 @@ static void OnPotentialHostWindowCreated(HWND hWnd, LPCWSTR lpClassName) {
     if (g_target == ProcessTarget::Explorer) {
         match = (_wcsicmp(lpClassName, L"Windows.UI.Composition.DesktopWindowContentBridge") == 0 ||
                  _wcsicmp(lpClassName, L"Shell_TrayWnd") == 0 ||
-                 _wcsicmp(lpClassName, L"TopLevelWindowForOverflowXamlIsland") == 0);
+                 _wcsicmp(lpClassName, L"TopLevelWindowForOverflowXamlIsland") == 0 ||
+                 _wcsicmp(lpClassName, L"Shell_InputSwitchTopLevelWindow") == 0 ||
+                 _wcsicmp(lpClassName, L"XamlExplorerHostIslandWindow") == 0);
     } else if (g_target == ProcessTarget::ShellHost) {
         match = (_wcsicmp(lpClassName, L"ControlCenterWindow") == 0);
     } else {
@@ -1980,12 +3733,19 @@ static DWORD WINAPI HeartbeatThreadProc(LPVOID) {
         }
         TouchTimestampAndPruneHidden(rendererAlive, snapMode);
 
-        // Retry attaching TAP in Explorer if mod loaded before Shell_TrayWnd finished creating XAML bridge
-        if (g_target == ProcessTarget::Explorer && !g_tapInitialized.load() && (++pollTick % 6 == 0)) {
-            if (HWND tb = FindProcessWindowByClass(L"Shell_TrayWnd")) {
-                HWND child = FindIslandChildOrigin(tb);
-                if (child && child != tb) {
-                    RunFromWindowThreadViaPostMessage(child, [](PVOID) { InitializeTapOnce(); }, nullptr);
+        // Retry attaching TAP if mod loaded before host window finished creating XAML bridge
+        if (!g_tapInitialized.load() && (++pollTick % 3 == 0)) {
+            if (g_target == ProcessTarget::Explorer) {
+                if (HWND tb = FindProcessWindowByClass(L"Shell_TrayWnd")) {
+                    HWND child = FindIslandChildOrigin(tb);
+                    if (child && child != tb) {
+                        RunFromWindowThreadViaPostMessage(child, [](PVOID) { InitializeTapOnce(); }, nullptr);
+                    }
+                }
+            } else {
+                auto hwnds = FindExistingHostWindows();
+                for (HWND h : hwnds) {
+                    RunFromWindowThreadViaPostMessage(h, [](PVOID) { InitializeTapOnce(); }, nullptr);
                 }
             }
         }
@@ -2016,7 +3776,9 @@ BOOL Wh_ModInit() {
     else return FALSE;
 
     LoadSettings();
-    InitSharedMemory();
+    if (InitSharedMemory()) {
+        NotifyRendererWake();
+    }
 
     HMODULE kernelBase = GetModuleHandleW(L"kernelbase.dll");
     if (kernelBase) {

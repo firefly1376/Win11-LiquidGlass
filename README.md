@@ -6,7 +6,7 @@
 
 <p align="center">
   <strong>iOS 26-style optical refractive Liquid Glass for Windows 11</strong><br />
-  为 Windows 11 带来 iOS 26 风格的真实光学折射液态玻璃效果（任务栏、托盘、折叠图标、开始菜单、控制中心、通知中心与通知横幅）
+  为 Windows 11 带来 iOS 26 风格的真实光学折射液态玻璃效果（任务栏、托盘、折叠图标、键盘布局浮窗、开始菜单及其头像/电源菜单、控制中心、通知中心与通知横幅）
 </p>
 
 <p align="center">
@@ -25,14 +25,18 @@
 | **任务栏主停靠胶囊** | `explorer.exe` | 动态读取可见图标包围盒并弹簧平滑伸缩，1:1 实时光学折射 |
 | **系统托盘胶囊** | `explorer.exe` | 独立圆角玻璃胶囊，自动适应图标增减与输入法/状态图标 |
 | **折叠托盘浮窗 (`^`)** | `explorer.exe` | `TopLevelWindowForOverflowXamlIsland` 玻璃背景与完整悬停/点击穿透 |
+| **键盘布局浮窗 (`Win+Space` / 托盘语言按钮)** | `explorer.exe` | 支持系统滑入展开动画与完整悬停/点击穿透 |
 | **开始菜单 & 搜索** | `StartMenuExperienceHost.exe` | 清空原生亚克力底板与阴影，统一渲染高通透水滴玻璃 |
+| **开始菜单账户头像 & 电源弹出菜单** | `StartMenuExperienceHost.exe` | 底部锚定展开动画与背景镂空裁切，不透穿底层开始菜单图标 |
 | **控制中心 & 媒体控制** | `ShellHost.exe` | 双卡片同步跟踪与淡入过渡，支持 `disableControlCenterExclude` 降级开关 |
 | **通知中心 & 日历** | `ShellExperienceHost.exe` | 动态贴合动画与尺寸变化 |
-| **浮动通知横幅 (Toast)** | `ShellExperienceHost.exe` | 实时捕获浮动通知并叠加液态玻璃 |
+| **浮动通知横幅 (Toast)** | `ShellExperienceHost.exe` | 实时捕获浮动通知并跟随按压缩放与右滑退出动画 |
 
 ### 核心亮点
 - **零 `dwm.exe` 注入**：不修改系统核心合成器，避免更新崩桌面与 Wallpaper Engine MPO 冲突。
-- **高刷低开销**：基于 `Windows.Graphics.Capture` `ReportAndRender` 脏矩形累积 + `ID3D11DeviceContext1::ClearView` + 空闲像素差分 (`PSDiff`)，静止时自动停帧，拖动窗口跟手流畅。
+- **真实物理光学折射（HLSL v3.15）**：全分辨率 FP16 线性光连续高斯模糊（17-tap 等效），Apple 凸面超椭圆曲线严格向内 3D 斯涅尔折射（无跨缝采样出血），亮度自适应高光/轮廓与无缝外阴影。
+- **高刷低开销与全屏避让**：基于 `Windows.Graphics.Capture` `ReportAndRender` 脏矩形累积、`ID3D11DeviceContext1::ClearView`、空闲像素差分 (`PSDiff`) 与 `WM_LGP_WAKE` 弹窗即时唤醒；全屏视频/游戏自动隐藏任务栏玻璃并清帧，打开 Win11 搜索不误隐藏。
+- **Toast 与浮窗动画跟随**：跟踪 `StateMachine` 按压缩放/右滑退场并抑制退场复位残影，同步跟随键盘布局与电源菜单展开动画。
 - **完全穿透不挡点击**：双叠加窗均采用 `WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOREDIRECTIONBITMAP` + `WM_NCHITTEST -> HTTRANSPARENT`。
 - **热重载配置**：修改 `config.json` 即时生效，无需重启进程。
 - **便携单程序**：静态链接 C++ 运行库，内嵌自定义多尺寸液态玻璃图标，相对自身目录读取配置与写入日志。
@@ -52,11 +56,11 @@
 
 ## 🚀 快速安装（推荐） / Quick Install
 
-1. 前往 [Releases](../../releases) 下载最新 **`Win11-LiquidGlass-v1.0.0-x64.zip`** 并解压到任意固定目录（例如 `D:\Tools\Win11-LiquidGlass`）。
+1. 前往 [Releases](../../releases) 下载最新 **`Win11-LiquidGlass-v1.1.0-x64.zip`** 并解压到任意固定目录（例如 `D:\Tools\Win11-LiquidGlass`）。
 2. 双击 **`Install.bat`**（自动请求管理员权限），脚本会完成：
    - 自动探测 Windhawk 安装目录、`AppDataPath` 与注册表路径；
    - 备份现有 Windhawk Mod 注册表到 `backup\`；
-   - 禁用冲突的官方 Styler 并部署统一桥接 Mod **`local@liquid-glass-panel-bridge` v3.1.3**；
+   - 禁用冲突的官方 Styler 并部署统一桥接 Mod **`local@liquid-glass-panel-bridge` v3.1.8**；
    - 重启 Windhawk 与 3 个轻量级 Shell 弹窗宿主进程（不关闭你的文件夹窗口）；
    - 写入开机自启（`HKCU\Software\Microsoft\Windows\CurrentVersion\Run\LiquidGlassPanels`）并后台启动 `LiquidGlassPanels.exe`。
 
@@ -97,7 +101,7 @@
 只要本机安装了 Windhawk（自带 Clang 工具链与 `windhawk.lib`），无需额外安装 Visual Studio 或 Windows SDK：
 
 ```powershell
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\Build.ps1 -Version 1.0.0 -SelfTest -Package
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\Build.ps1 -Version 1.1.0 -SelfTest -Package
 ```
 
 常用参数：
@@ -112,7 +116,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\Build.ps1 -Ver
 
 ```text
 explorer.exe ────────────────┐
-StartMenuExperienceHost.exe ─┼──► local@liquid-glass-panel-bridge (Windhawk v3.1.3)
+StartMenuExperienceHost.exe ─┼──► local@liquid-glass-panel-bridge (Windhawk v3.1.8)
 ShellHost.exe ───────────────┤         │  (Sole XAML Diagnostics consumer + Seqlock SHM)
 ShellExperienceHost.exe ─────┘         ▼
                           LiquidGlassPanels.exe (D3D11 + DirectComposition + WGC)
@@ -133,6 +137,7 @@ ShellExperienceHost.exe ─────┘         ▼
 
 - 由于玻璃叠加窗与被接管面板启用了 `WDA_EXCLUDEFROMCAPTURE` 以防止自反馈折射模糊，**常规截图/录屏工具不会拍到液态玻璃层**（这是该零 `dwm.exe` 注入方案的固有设计取舍，物理屏幕显示完全正常）。
 - 如果使用 **开始菜单/任务栏/通知中心** 其他 Windhawk 美化 Mod，请先禁用它们以免抢占 XAML Diagnostics 单消费者槽位。
+- 如果同时使用 **Wallpaper Engine**，打开 Win11 搜索时若出现任务栏背景变黑/动态壁纸暂停，请在 Wallpaper Engine 中添加规则：`设置 → 性能 → 应用程序规则 → 添加 shellhost.exe → 条件：全屏时 → 动作：保持运行`。
 - 本项目仅包含 `local@liquid-glass-panel-bridge` 与 `LiquidGlassPanels` 原创实现，不包含任何第三方 Windhawk Mod 源码。
 
 ---

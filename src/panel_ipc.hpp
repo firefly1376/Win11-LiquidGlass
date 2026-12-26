@@ -30,6 +30,8 @@ enum PanelKind : uint32_t {
     PANEL_TOAST = 8,
     PANEL_TASKBAR_DOCK = 9,
     PANEL_TASKBAR_TRAY = 10,
+    PANEL_INPUT_SWITCHER = 11,
+    PANEL_START_FLYOUT = 12,
 };
 
 inline bool IsTaskbarKind(uint32_t kind) {
@@ -117,6 +119,17 @@ public:
         return n;
     }
 
+    uint64_t TotalSequence() const {
+        uint64_t sum = 0;
+        for (const auto& kv : mappings_) {
+            if (kv.second.view) {
+                sum += static_cast<uint64_t>(static_cast<uint32_t>(
+                    *reinterpret_cast<const volatile LONG*>(&kv.second.view->sequence)));
+            }
+        }
+        return sum;
+    }
+
     std::vector<std::wstring> ConnectedSummary() const {
         std::vector<std::wstring> out;
         for (const auto& kv : mappings_) {
@@ -151,22 +164,57 @@ public:
         return out;
     }
 
+    bool TryConnectPid(uint32_t pid) {
+        if (pid == 0) return false;
+        auto it = mappings_.find(pid);
+        if (it != mappings_.end() && it->second.view) return true;
+
+        HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+        if (!hProc) return false;
+
+        wchar_t fullPath[MAX_PATH]{};
+        DWORD sz = ARRAYSIZE(fullPath);
+        BOOL ok = QueryFullProcessImageNameW(hProc, 0, fullPath, &sz);
+        CloseHandle(hProc);
+        if (!ok || sz == 0) return false;
+
+        const wchar_t* base = wcsrchr(fullPath, L'\\');
+        base = base ? (base + 1) : fullPath;
+        if (_wcsicmp(base, L"explorer.exe") != 0 &&
+            _wcsicmp(base, L"StartMenuExperienceHost.exe") != 0 &&
+            _wcsicmp(base, L"ShellHost.exe") != 0 &&
+            _wcsicmp(base, L"ShellExperienceHost.exe") != 0) {
+            return false;
+        }
+
+        TryOpenMapping(pid, base);
+        auto itAfter = mappings_.find(pid);
+        return itAfter != mappings_.end() && itAfter->second.view != nullptr;
+    }
+
     void RefreshProcesses() {
         uint64_t now = GetTickCount64();
-        size_t conn = ConnectedCount();
-        if (conn >= 4) {
-            bool allAlive = true;
-            for (const auto& kv : mappings_) {
-                if (!kv.second.view) continue;
-                if (!kv.second.hProc || WaitForSingleObject(kv.second.hProc, 0) != WAIT_TIMEOUT) {
-                    allAlive = false;
-                    break;
-                }
+        bool hasExplorer = false;
+        bool hasStart = false;
+        bool hasShellHost = false;
+        bool hasShellExp = false;
+        bool allAlive = true;
+        for (const auto& kv : mappings_) {
+            if (!kv.second.view) continue;
+            if (!kv.second.hProc || WaitForSingleObject(kv.second.hProc, 0) != WAIT_TIMEOUT) {
+                allAlive = false;
+                continue;
             }
-            if (allAlive && (now - lastScanMs_) < 15000) {
-                return;
-            }
-        } else if (!mappings_.empty() && (now - lastScanMs_) < 750) {
+            const auto& pn = kv.second.processName;
+            if (_wcsicmp(pn.c_str(), L"explorer.exe") == 0) hasExplorer = true;
+            else if (_wcsicmp(pn.c_str(), L"StartMenuExperienceHost.exe") == 0) hasStart = true;
+            else if (_wcsicmp(pn.c_str(), L"ShellHost.exe") == 0) hasShellHost = true;
+            else if (_wcsicmp(pn.c_str(), L"ShellExperienceHost.exe") == 0) hasShellExp = true;
+        }
+        bool allFourTypesConnected = hasExplorer && hasStart && hasShellHost && hasShellExp;
+        if (allFourTypesConnected && allAlive && (now - lastScanMs_) < 2000) {
+            return;
+        } else if (!allFourTypesConnected && !mappings_.empty() && (now - lastScanMs_) < 500) {
             return;
         }
         lastScanMs_ = now;

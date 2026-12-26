@@ -34,7 +34,8 @@ cbuffer GlassCB : register(b0) {
     float  uTbCapTop;
     float4 uDiffRect;
     float  uInvTbCapH;
-    float3 uPad2;
+    float2 uInvBlurRes;
+    float  uPad2;
     CardGPU uCards[8];
 };
 
@@ -51,25 +52,55 @@ VSOut VSMain(uint id : SV_VertexID) {
     return o;
 }
 
+float3 srgbToLinear(float3 c) {
+    c = saturate(c);
+    return c * (c * (c * 0.305306011 + 0.682171111) + 0.012522878);
+}
+
+float3 linearToSrgb(float3 c) {
+    c = max(c, 0.0);
+    float3 lo = c * 12.92;
+    float3 hi = 1.055 * pow(max(c, 1e-6), 1.0 / 2.4) - 0.055;
+    return saturate(lerp(lo, hi, step(0.0031308, c)));
+}
+
 float4 PSBlur(VSOut i) : SV_TARGET {
+    bool isHPass = (uBlurDir.x > 0.5);
     if (uBlurPx < 0.1) {
-        return float4(texSharp.Sample(sampLin, i.uv).rgb, 1.0);
+        float3 c = texSharp.Sample(sampLin, i.uv).rgb;
+        return float4(isHPass ? srgbToLinear(c) : c, 1.0);
     }
-    // Clean full-resolution 9-tap separable Gaussian blur for crystal-clear iOS 26 glass
-    static const float weights[5] = {
-        0.22702703, 0.19459459, 0.12162162, 0.05405405, 0.01621622
-    };
-    float2 stepUv = uBlurDir * uInvResolution * max(0.0, uBlurPx * 0.55);
-    float2 minUv = uInvResolution * 0.5;
+    // Continuous 1D Gaussian at full-res in FP16 linear light using hardware bilinear-paired taps (9 fetches = 17-tap equivalent)
+    float sigma = max(0.45, uBlurPx * 0.45);
+    float inv2Sigma2 = 0.5 / (sigma * sigma);
+    float stepScale = max(1.0, (sigma * 2.6) / 8.0);
+    float2 minUv = uInvBlurRes * 0.5;
     float2 maxUv = 1.0 - minUv;
-    float3 acc = texSharp.Sample(sampLin, clamp(i.uv, minUv, maxUv)).rgb * weights[0];
+    float2 dirUv = uBlurDir * uInvBlurRes;
+
+    float3 center = texSharp.Sample(sampLin, clamp(i.uv, minUv, maxUv)).rgb;
+    float3 acc = isHPass ? srgbToLinear(center) : center;
+    float wSum = 1.0;
+
     [unroll]
-    for (int k = 1; k < 5; ++k) {
-        float2 off = stepUv * (float)k;
-        acc += texSharp.Sample(sampLin, clamp(i.uv + off, minUv, maxUv)).rgb * weights[k];
-        acc += texSharp.Sample(sampLin, clamp(i.uv - off, minUv, maxUv)).rgb * weights[k];
+    for (int m = 1; m <= 4; ++m) {
+        float d1 = (float)(2 * m - 1) * stepScale;
+        float d2 = (float)(2 * m) * stepScale;
+        float w1 = exp(-(d1 * d1) * inv2Sigma2);
+        float w2 = exp(-(d2 * d2) * inv2Sigma2);
+        float wPair = w1 + w2;
+        float offPx = (d1 * w1 + d2 * w2) / max(wPair, 1e-6);
+        float2 off = dirUv * offPx;
+        float3 sPos = texSharp.Sample(sampLin, clamp(i.uv + off, minUv, maxUv)).rgb;
+        float3 sNeg = texSharp.Sample(sampLin, clamp(i.uv - off, minUv, maxUv)).rgb;
+        if (isHPass) {
+            sPos = srgbToLinear(sPos);
+            sNeg = srgbToLinear(sNeg);
+        }
+        acc += (sPos + sNeg) * wPair;
+        wSum += 2.0 * wPair;
     }
-    return float4(acc, 1.0);
+    return float4(acc / wSum, 1.0);
 }
 
 // Signed distance to rounded box centered at 0, half-extent b, corner radius r
@@ -98,26 +129,67 @@ float3 applySaturation(float3 c, float sat) {
     return saturate(lerp(float3(lum, lum, lum), c, sat));
 }
 
-float3 sampleGlass(float2 uv, float frostMix) {
+float3 sampleGlassLin(float2 uv, float frostMix) {
     float2 minUv = uInvResolution * 0.5;
     float2 maxUv = 1.0 - minUv;
     float2 cuv = clamp(uv, minUv, maxUv);
-    float3 sharp = texSharp.Sample(sampLin, cuv).rgb;
-    if (frostMix < 0.005 || uBlurPx < 0.1) {
-        return sharp;
+    if (frostMix < 0.005 || uBlurPx < 0.1 || uUseInlineBlur > 0.5) {
+        return srgbToLinear(texSharp.Sample(sampLin, cuv).rgb);
     }
-    float3 blur;
-    if (uUseInlineBlur > 0.5) {
-        float2 d = uInvResolution * (uBlurPx * 0.85);
-        float3 b0 = texSharp.Sample(sampLin, clamp(cuv + float2( d.x,  d.y), minUv, maxUv)).rgb;
-        float3 b1 = texSharp.Sample(sampLin, clamp(cuv + float2(-d.x,  d.y), minUv, maxUv)).rgb;
-        float3 b2 = texSharp.Sample(sampLin, clamp(cuv + float2( d.x, -d.y), minUv, maxUv)).rgb;
-        float3 b3 = texSharp.Sample(sampLin, clamp(cuv + float2(-d.x, -d.y), minUv, maxUv)).rgb;
-        blur = sharp * 0.20 + (b0 + b1 + b2 + b3) * 0.20;
-    } else {
-        blur = texBlurred.Sample(sampLin, cuv).rgb;
+    float3 blurLin = texBlurred.Sample(sampLin, cuv).rgb;
+    if (frostMix >= 0.995) {
+        return blurLin;
     }
-    return lerp(sharp, blur, frostMix);
+    float3 sharpLin = srgbToLinear(texSharp.Sample(sampLin, cuv).rgb);
+    return lerp(sharpLin, blurLin, frostMix);
+}
+
+float3 sampleSpectralGlassLin(float2 baseUv, float2 dispUv, float spread, bool useBlur) {
+    static const float kSpecOff[5] = { -1.0, -0.5, 0.0, 0.5, 1.0 };
+    static const float3 kSpecW[5] = {
+        float3(0.45, 0.05, 0.00),
+        float3(0.40, 0.30, 0.00),
+        float3(0.15, 0.40, 0.15),
+        float3(0.00, 0.25, 0.40),
+        float3(0.00, 0.00, 0.45)
+    };
+    float2 minUv = uInvResolution * 0.5;
+    float2 maxUv = 1.0 - minUv;
+    float3 acc = float3(0.0, 0.0, 0.0);
+    [unroll]
+    for (int k = 0; k < 5; ++k) {
+        float2 uv = clamp(baseUv + dispUv * (1.0 + kSpecOff[k] * spread), minUv, maxUv);
+        float3 s = useBlur ? texBlurred.Sample(sampLin, uv).rgb : srgbToLinear(texSharp.Sample(sampLin, uv).rgb);
+        acc += s * kSpecW[k];
+    }
+    return acc;
+}
+
+float3 shadeGlassInterior(float3 refrLin, float2 px, float2 mn, float2 mx, bool isPill, bool isFlyout, float tintFactor) {
+    float3 refr = linearToSrgb(refrLin);
+    refr = applySaturation(refr, uSaturation);
+
+    // Adaptive light crystal absorption tint (airy transparency while preserving icon/text legibility)
+    float lum = dot(refr, float3(0.2126, 0.7152, 0.0722));
+    float tintAlpha = lerp(uBaseTintAlpha, uMaxTintAlpha, smoothstep(0.30, 0.85, lum)) * (isPill ? 0.52 : 0.92) * tintFactor;
+    tintAlpha = saturate(tintAlpha + (isFlyout ? 0.06 * tintFactor : 0.0));
+    float3 col = lerp(refr, float3(0.04, 0.05, 0.075), tintAlpha);
+
+    // Subtle luminosity lift over very dark regions so dark backdrops still read as translucent glass
+    float darkLift = (1.0 - smoothstep(0.05, 0.35, lum)) * (isPill ? 0.016 : 0.010) * tintFactor;
+    col += float3(0.90, 0.94, 1.0) * darkLift;
+
+    // Subtle overhead crystal surface sheen for optical depth (damped on bright scenes)
+    float brightDamp = lerp(1.0, 0.25, smoothstep(0.45, 0.88, lum));
+    float vNorm = saturate((px.y - mn.y) / max(1.0, mx.y - mn.y));
+    float topSheen = exp(-vNorm * 3.4) * (isPill ? 0.026 : 0.032) * (0.45 + 0.55 * uSpecularStrength) * brightDamp;
+    col += float3(0.94, 0.97, 1.0) * topSheen;
+
+    // Static screen-space Interleaved Gradient Noise (IGN) micro-grain (eliminates banding without haze)
+    float ign = frac(52.9829189 * frac(dot(px, float2(0.06711056, 0.00583715)))) - 0.5;
+    float grainAmp = (uBlurPx >= 0.5 && uUseInlineBlur < 0.5) ? 0.0045 : 0.002;
+    col += ign * grainAmp;
+    return saturate(col);
 }
 
 float2 snellDisp(float3 surfN, float ior, float effThick) {
@@ -135,6 +207,7 @@ float4 evaluateCard(float2 px, CardGPU card) {
     float opacity = saturate(card.params.y);
     uint kind = (uint)(card.params.z + 0.5);
     bool isPill = (kind == 9u || kind == 10u);
+    bool isFlyout = (kind == 12u);
 
     float pad = max(uShadowRadiusPx * (isPill ? 1.2 : 2.0), 6.0);
     float2 p = px - center;
@@ -144,15 +217,19 @@ float4 evaluateCard(float2 px, CardGPU card) {
 
     float d = sdRoundedBox(p, halfSize, r);
 
-    // Subtle floating outer shadow
-    float shadowShift = isPill ? 2.5 * uDpiScale : 5.0 * uDpiScale;
+    // Subtle floating outer shadow (seamless from d=0 with no detached white gap; soft-faded at popup viewport bottom)
+    float shadowShift = isPill ? 2.0 * uDpiScale : 3.0 * uDpiScale;
     float shRad = isPill ? min(uShadowRadiusPx * 0.65, 12.0 * uDpiScale) : uShadowRadiusPx;
     float sdSh = sdRoundedBox(p - float2(0.0, shadowShift), halfSize, r);
     float shadowA = 0.0;
-    if (shRad > 0.5 && sdSh > -2.0) {
-        float tSh = max(sdSh, 0.0) / shRad;
-        float shBase = isPill ? uShadowAlpha * 0.68 : uShadowAlpha;
-        shadowA = shBase * exp(-tSh * tSh * 2.4) * opacity;
+    if (shRad > 0.5 && d > -1.5) {
+        float tSh = max(sdSh + shadowShift * 0.5, 0.0) / shRad;
+        float shBase = isPill ? uShadowAlpha * 0.68 : (isFlyout ? min(0.75, uShadowAlpha * 1.30) : uShadowAlpha);
+        shadowA = shBase * exp(-tSh * tSh * 3.8) * opacity;
+        if (!isPill) {
+            float vpBotDist = (uViewportOrigin.y + uViewportSize.y) - px.y;
+            shadowA *= smoothstep(0.0, 5.0 * uDpiScale, vpBotDist);
+        }
     }
 
     if (d > 1.25) {
@@ -162,86 +239,72 @@ float4 evaluateCard(float2 px, CardGPU card) {
     // Smooth antialiased edge coverage
     float edgeMask = smoothstep(0.95, -0.95, d) * opacity;
 
-    // Continuous corner optical normal & true 3D Snell's Law fold-free convex bevel refraction
-    float bezelPx = clamp(isPill ? min(uBezelPx * 0.85, minHalf * 0.90) : uBezelPx, 4.0, minHalf * 0.90);
-    float rField = clamp(max(r, bezelPx), 0.0, minHalf);
+    // True Apple convex squircle h(t)=(1-(1-t)^4)^(1/4) with physically inward 3D Snell refraction (zero out-of-panel leakage)
+    float bezelPx = clamp(isPill ? min(uBezelPx * 0.68, minHalf * 0.88) : (isFlyout ? min(uBezelPx * 0.64, minHalf * 0.48) : uBezelPx * 0.80), 6.0 * uDpiScale, minHalf * 0.88);
+    if (d <= -max(bezelPx, 12.0 * uDpiScale)) {
+        float3 refrLin = sampleGlassLin(px * uInvResolution, 1.0);
+        float3 col = shadeGlassInterior(refrLin, px, mn, mx, isPill, isFlyout, 1.0);
+        return float4(col * opacity, opacity);
+    }
+    float rField = clamp(max(r, bezelPx * 1.15), 0.0, minHalf);
     float2 N_rim = sdRoundedBoxNormal(p, halfSize, r);
-    float2 N_refr = sdRoundedBoxNormal(p, halfSize, rField);
+    float2 N_box = sdRoundedBoxNormal(p, halfSize, rField);
+    float2 pNorm = p / max(halfSize, float2(1.0, 1.0));
+    float2 N_rad = (length(pNorm) > 1e-4) ? normalize(pNorm) : N_box;
+    float2 qField = abs(p) - halfSize + rField;
+    float cornerBlend = smoothstep(0.0, 1.0, length(max(qField, 0.0)) / max(rField, 1.0));
+    float2 N_flow = normalize(lerp(N_box, N_rad, (isPill ? 0.28 : 0.18) * (1.0 - cornerBlend * 0.5)));
 
-    float t = saturate(-d / bezelPx); // 0 at outer rim, 1 in flat interior
+    float t = saturate(-d / bezelPx); // 0 at outer rim, 1 at inner edge of meniscus
     float u = 1.0 - t;
+    float uc = min(u, 0.994);
+    float u2 = uc * uc;
+    float u3 = u2 * uc;
+    float u4 = u2 * u2;
+    float slope = 1.35 * u3 / pow(max(1e-4, 1.0 - u4), 0.75);
+    float3 surfN = normalize(float3(N_flow * slope, 1.0));
 
-    float slope = 1.35 * u * u;
-    float3 surfN = normalize(float3(N_refr * slope, 1.0));
-    float refrPx = isPill ? uRefractionPx * 0.80 : uRefractionPx;
-    float effThick = min(refrPx, bezelPx * 0.88);
+    float effThick = isPill ? min(uRefractionPx * 0.78, minHalf * 0.94)
+                            : (isFlyout ? min(uRefractionPx * 0.85, minHalf * 0.90)
+                                        : min(uRefractionPx * 1.04, minHalf * 0.92));
+    float2 dispPxVec = snellDisp(surfN, 1.52, effThick); // Strictly inward (-N_flow)
+    float dispMag = length(dispPxVec);
     float2 baseUv = px * uInvResolution;
+    float2 dispUv = dispPxVec * uInvResolution;
 
-    // Pure crystal 0% blur on outer curved bevel, whisper-soft crystal interior (zero fog)
-    float frostMix = lerp(0.0, isPill ? 0.16 : 0.28, smoothstep(0.10, 0.65, t));
-
-    // Physical per-channel IOR chromatic dispersion along curved lens edge
-    float3 refr;
-    if (uDispersion > 0.001 && u > 0.01) {
-        float iorG = 1.49;
-        float iorR = max(1.08, iorG - uDispersion * 1.15);
-        float iorB = iorG + uDispersion * 1.15;
-        float2 minUv = uInvResolution * 0.5;
-        float2 maxUv = 1.0 - minUv;
-        float2 uvR = clamp(baseUv + snellDisp(surfN, iorR, effThick) * uInvResolution, minUv, maxUv);
-        float2 uvG = clamp(baseUv + snellDisp(surfN, iorG, effThick) * uInvResolution, minUv, maxUv);
-        float2 uvB = clamp(baseUv + snellDisp(surfN, iorB, effThick) * uInvResolution, minUv, maxUv);
-        float3 sharp = float3(
-            texSharp.Sample(sampLin, uvR).r,
-            texSharp.Sample(sampLin, uvG).g,
-            texSharp.Sample(sampLin, uvB).b
-        );
-        if (frostMix >= 0.005 && uBlurPx >= 0.1) {
-            float3 blur;
-            if (uUseInlineBlur > 0.5) {
-                float2 dBlur = uInvResolution * (uBlurPx * 0.85);
-                float3 b0 = texSharp.Sample(sampLin, clamp(uvG + float2( dBlur.x,  dBlur.y), minUv, maxUv)).rgb;
-                float3 b1 = texSharp.Sample(sampLin, clamp(uvG + float2(-dBlur.x,  dBlur.y), minUv, maxUv)).rgb;
-                float3 b2 = texSharp.Sample(sampLin, clamp(uvG + float2( dBlur.x, -dBlur.y), minUv, maxUv)).rgb;
-                float3 b3 = texSharp.Sample(sampLin, clamp(uvG + float2(-dBlur.x, -dBlur.y), minUv, maxUv)).rgb;
-                blur = sharp * 0.20 + (b0 + b1 + b2 + b3) * 0.20;
-            } else {
-                blur = texBlurred.Sample(sampLin, uvG).rgb;
-            }
-            refr = lerp(sharp, blur, frostMix);
-        } else {
-            refr = sharp;
-        }
+    bool useBlur = (uBlurPx >= 0.1 && uUseInlineBlur < 0.5);
+    float3 refrLin;
+    if (uDispersion > 0.001 && dispMag > 0.35) {
+        float meniscusNorm = saturate(dispMag / max(effThick, 1.0));
+        float spread = clamp(uDispersion * 7.5, 0.0, 0.36) * meniscusNorm;
+        refrLin = sampleSpectralGlassLin(baseUv, dispUv, spread, useBlur);
     } else {
-        refr = sampleGlass(baseUv + snellDisp(surfN, 1.49, effThick) * uInvResolution, frostMix);
+        refrLin = sampleGlassLin(baseUv + dispUv, useBlur ? 1.0 : 0.0);
     }
 
-    // Vibrant crystal saturation boost
-    refr = applySaturation(refr, uSaturation);
+    float tintFactor = lerp(0.84, 1.0, smoothstep(0.0, 0.35, t));
+    float3 col = shadeGlassInterior(refrLin, px, mn, mx, isPill, isFlyout, tintFactor);
 
-    // Adaptive smoked-crystal tint for crisp text legibility (zero fog/haze)
-    float lum = dot(refr, float3(0.2126, 0.7152, 0.0722));
-    float tintAlpha = lerp(uBaseTintAlpha, uMaxTintAlpha, smoothstep(0.32, 0.85, lum));
-    tintAlpha *= (isPill ? 0.78 : 1.0) * lerp(0.20, 1.0, smoothstep(0.0, 0.45, t));
-    float3 glassTint = float3(0.03, 0.035, 0.05);
-    float3 col = lerp(refr, glassTint, tintAlpha);
+    // Crisp diagonal jewel specular highlight with luminance-adaptive damping (no chalky white border on bright scenes)
+    float bgLum = dot(linearToSrgb(refrLin), float3(0.2126, 0.7152, 0.0722));
+    float lumSpecScale = lerp(1.0, 0.34, smoothstep(0.42, 0.88, bgLum));
 
-    // Refined iOS 26 specular rim (concentrated at diagonal corners, no rigid vertical neon bar)
     float2 lightDir1 = normalize(float2(-0.55, -0.835));
     float2 lightDir2 = normalize(float2(0.55, 0.835));
     float ndl1 = saturate(dot(N_rim, lightDir1));
     float ndl2 = saturate(dot(N_rim, lightDir2));
 
-    float rimOuter = exp(-abs(d + 0.45 * uDpiScale) / max(0.65, 0.65 * uDpiScale));
-    float innerCaustic = exp(-max(-d, 0.0) / max(2.5, 4.0 * uDpiScale)) * (1.0 - smoothstep(0.0, 0.25, t));
+    float rimCrisp = exp(-abs(d + 0.50 * uDpiScale) / max(0.50, 0.52 * uDpiScale));
+    float innerRim = exp(-max(-d, 0.0) / max(1.8, 2.2 * uDpiScale)) * (1.0 - smoothstep(0.0, 0.18, t));
+    float dirLight = 0.08 + 0.86 * pow(ndl1, 3.6) + 0.42 * pow(ndl2, 4.0);
 
-    float spec = rimOuter * (0.09 + 0.88 * pow(ndl1, 3.8) + 0.42 * pow(ndl2, 4.4));
-    spec += innerCaustic * (0.03 + 0.14 * pow(ndl1, 2.8));
-    col += float3(0.98, 0.99, 1.0) * (spec * uSpecularStrength);
+    float spec = (rimCrisp * 0.82 + innerRim * 0.14) * dirLight * lumSpecScale;
+    col += float3(0.98, 0.99, 1.0) * (spec * uSpecularStrength * (isFlyout ? 1.08 : 1.0));
 
-    // Subtle dark hairline perimeter for crisp definition over bright windows
-    float hairline = exp(-abs(d + 0.15 * uDpiScale) / max(0.50, 0.50 * uDpiScale)) * 0.14;
-    col = lerp(col, float3(0.02, 0.02, 0.03), hairline * (1.0 - saturate(spec)));
+    // Delicate crisp glass perimeter definition (stronger on bright white backgrounds so edge stays refined, never chalky)
+    float edgeDarkAmt = lerp(0.05, 0.12, smoothstep(0.45, 0.85, bgLum));
+    float outerEdge = exp(-abs(d + 0.15 * uDpiScale) / max(0.42, 0.42 * uDpiScale)) * edgeDarkAmt;
+    col = lerp(col, float3(0.04, 0.05, 0.07), outerEdge * (1.0 - saturate(spec * 1.4)));
 
     float3 glassPremul = saturate(col) * edgeMask;
     float outA = edgeMask + shadowA * (1.0 - edgeMask);

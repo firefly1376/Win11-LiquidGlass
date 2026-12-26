@@ -13,10 +13,10 @@ namespace lgp {
 
 struct GlassConfig {
     bool enabled = true;
-    int maxFps = 120;
-    float blurRadiusDip = 1.4f;
-    float bezelWidthDip = 26.0f;
-    float refractionStrengthDip = 24.0f;
+    int maxFps = 240;
+    float blurRadiusDip = 2.0f;
+    float bezelWidthDip = 30.0f;
+    float refractionStrengthDip = 27.0f;
     float dispersion = 0.032f;
     float saturation = 1.32f;
     float baseTintAlpha = 0.18f;

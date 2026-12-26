@@ -75,6 +75,7 @@ namespace lgp {
 
 static constexpr UINT WM_LGP_FREEZE_SNAP = WM_APP + 200;
 static constexpr UINT WM_LGP_UNFREEZE_SNAP = WM_APP + 201;
+static constexpr UINT WM_LGP_WAKE = WM_APP + 202;
 
 static inline void LogLine(bool enabled, const wchar_t* fmt, ...) {
     if (!enabled) return;
@@ -139,7 +140,8 @@ struct alignas(16) GlassCB {
     float tbCapTop;
     float diffRect[4];
     float invTbCapH;
-    float pad2[3];
+    float invBlurRes[2];
+    float pad2;
     CardGPU cards[8];
 };
 
@@ -192,6 +194,16 @@ public:
         if (msg == WM_MOUSEACTIVATE) {
             return MA_NOACTIVATE;
         }
+        if (msg == WM_LGP_WAKE) {
+            if (wp != 0 && s_instance_) {
+                std::lock_guard<std::mutex> lock(s_instance_->wakePidMutex_);
+                uint32_t pid = static_cast<uint32_t>(wp);
+                if (s_instance_->wakePids_.size() < 32) {
+                    s_instance_->wakePids_.push_back(pid);
+                }
+            }
+            return 0;
+        }
         auto* self = s_instance_;
         if (self) {
             if (msg == WM_LGP_FREEZE_SNAP) {
@@ -219,6 +231,7 @@ public:
     void ExitSnapshotMode() {
         if (!overlayHwnd_) return;
         SetWindowDisplayAffinity(overlayHwnd_, WDA_EXCLUDEFROMCAPTURE);
+        ChangeWindowMessageFilterEx(overlayHwnd_, WM_LGP_WAKE, MSGFLT_ALLOW, nullptr);
         if (tbHwnd_) SetWindowDisplayAffinity(tbHwnd_, WDA_EXCLUDEFROMCAPTURE);
         SetWindowLongPtrW(overlayHwnd_, GWLP_USERDATA, 0);
         captureFrozen_.store(false);
@@ -292,6 +305,7 @@ public:
             return false;
         }
         SetWindowDisplayAffinity(overlayHwnd_, WDA_EXCLUDEFROMCAPTURE);
+        ChangeWindowMessageFilterEx(overlayHwnd_, WM_LGP_WAKE, MSGFLT_ALLOW, nullptr);
 
         tbHwnd_ = CreateWindowExW(
             kOverlayExStyle, kTaskbarWndClass, L"LiquidGlassTaskbarOverlay",
@@ -359,13 +373,22 @@ public:
     HWND OverlayHwnd() const { return overlayHwnd_; }
     HWND TaskbarHwnd() const { return tbHwnd_; }
     HANDLE FrameEvent() const { return frameEvent_; }
+    std::vector<uint32_t> ConsumeWakePids() {
+        std::vector<uint32_t> out;
+        std::lock_guard<std::mutex> lock(wakePidMutex_);
+        out.swap(wakePids_);
+        return out;
+    }
     void InvalidateBlur() {
         std::lock_guard<std::mutex> lock(d3dMutex_);
-        blurDirty_ = true;
-        blurredRegion_ = RECT{0, 0, 0, 0};
+        blurDirtyPopup_ = true;
+        blurredRegionPopup_ = RECT{0, 0, 0, 0};
+        blurDirtyTb_ = true;
+        blurredRegionTb_ = RECT{0, 0, 0, 0};
     }
     bool IsCapturing() const { return capturing_; }
     bool IsTaskbarShown() const { return tbShown_.load(); }
+    bool IsPopupUiAnimating() const { return popupUiAnimating_.load(); }
     bool BorderlessConfirmed() const { return borderlessOk_; }
     bool HasFrame() const { return hasFrame_.load(); }
     uint64_t FrameSeq() const { return frameSeq_.load(); }
@@ -615,8 +638,8 @@ public:
             ShowWindow(overlayHwnd_, SW_HIDE);
             popupShown_.store(false);
             lastPopupInsertAfter_ = nullptr;
-            popupFadeStartMs_.clear();
             popupIdleDiffInFlight_.store(false);
+            popupUiAnimating_.store(false);
             std::lock_guard<std::mutex> lock(d3dMutex_);
             // Flush a fully transparent frame so DWM never flashes a stale panel when reopened
             if (d3dCtx_ && popupBackRtv_ && swapChainPopup_) {
@@ -635,6 +658,7 @@ public:
             popupIdleSnapFresh_ = false;
             popupActiveDiffPending_ = false;
             popupActiveUntilMs_ = 0;
+            popupAnimUntilMs_ = 0;
             lastPopupActiveDiffCheckMs_ = 0;
             lastPopupRenderMs_ = 0;
             popupClearState_.Reset();
@@ -650,9 +674,135 @@ public:
             dockSmooth_.valid = false;
             traySmooth_.valid = false;
             std::lock_guard<std::mutex> lock(d3dMutex_);
+            // Flush a fully transparent frame so returning from fullscreen never flashes stale glass
+            if (d3dCtx_ && tbBackRtv_ && swapChainTb_) {
+                const float clearCol[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                ID3D11RenderTargetView* rtv = tbBackRtv_.get();
+                d3dCtx_->OMSetRenderTargets(1, &rtv, nullptr);
+                d3dCtx_->RSSetState(nullptr);
+                d3dCtx_->ClearRenderTargetView(rtv, clearCol);
+                swapChainTb_->Present(0, 0);
+                d3dCtx_->Flush();
+            }
             cachedTbCards_.clear();
             tbClearState_.Reset();
         }
+    }
+
+    static bool IsShellOverlayProcess(HWND h, LONG_PTR ex) {
+        DWORD pid = 0;
+        if (!GetWindowThreadProcessId(h, &pid) || pid == 0) return false;
+        HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+        if (!proc) return false;
+        wchar_t path[MAX_PATH]{};
+        DWORD len = ARRAYSIZE(path);
+        bool ok = QueryFullProcessImageNameW(proc, 0, path, &len) != FALSE;
+        CloseHandle(proc);
+        if (!ok || len == 0) return false;
+        const wchar_t* name = wcsrchr(path, L'\\');
+        name = name ? (name + 1) : path;
+        if (_wcsicmp(name, L"ShellHost.exe") == 0 ||
+            _wcsicmp(name, L"StartMenuExperienceHost.exe") == 0 ||
+            _wcsicmp(name, L"ShellExperienceHost.exe") == 0 ||
+            _wcsicmp(name, L"SearchHost.exe") == 0 ||
+            _wcsicmp(name, L"SearchApp.exe") == 0 ||
+            _wcsicmp(name, L"TextInputHost.exe") == 0) {
+            return true;
+        }
+        if (_wcsicmp(name, L"explorer.exe") == 0 && (ex & WS_EX_NOREDIRECTIONBITMAP) != 0) {
+            return true;
+        }
+        return false;
+    }
+
+    bool IsTaskbarOccludedOrHidden(HWND trayHwnd, std::wstring* outBlockerCls = nullptr) const {
+        if (!trayHwnd || !IsWindow(trayHwnd) || !IsWindowVisible(trayHwnd)) {
+            if (outBlockerCls) *outBlockerCls = L"<tray-hidden>";
+            return true;
+        }
+        DWORD tbCloaked = 0;
+        if (SUCCEEDED(DwmGetWindowAttribute(trayHwnd, DWMWA_CLOAKED, &tbCloaked, sizeof(tbCloaked))) && tbCloaked != 0) {
+            if (outBlockerCls) *outBlockerCls = L"<tray-cloaked>";
+            return true;
+        }
+        RECT trayRect{};
+        if (!GetWindowRect(trayHwnd, &trayRect)) {
+            if (outBlockerCls) *outBlockerCls = L"<tray-norect>";
+            return true;
+        }
+        HMONITOR hMon = MonitorFromWindow(trayHwnd, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO mi{};
+        mi.cbSize = sizeof(mi);
+        if (!GetMonitorInfoW(hMon, &mi)) return false;
+        const RECT& mr = mi.rcMonitor;
+
+        LONG visL = (std::max)(trayRect.left, mr.left);
+        LONG visT = (std::max)(trayRect.top, mr.top);
+        LONG visR = (std::min)(trayRect.right, mr.right);
+        LONG visB = (std::min)(trayRect.bottom, mr.bottom);
+        if ((visR - visL) < 64 || (visB - visT) < 16) {
+            if (outBlockerCls) *outBlockerCls = L"<auto-hide>";
+            return true; // Auto-hidden or off-screen taskbar
+        }
+        LONG monH = mr.bottom - mr.top;
+
+        HWND cur = GetWindow(trayHwnd, GW_HWNDPREV);
+        for (int i = 0; i < 256 && cur; ++i, cur = GetWindow(cur, GW_HWNDPREV)) {
+            if (cur == tbHwnd_ || cur == overlayHwnd_) continue;
+            if (!IsWindowVisible(cur) || IsIconic(cur)) continue;
+            DWORD cloaked = 0;
+            if (SUCCEEDED(DwmGetWindowAttribute(cur, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked != 0) {
+                continue;
+            }
+            LONG_PTR ex = GetWindowLongPtrW(cur, GWL_EXSTYLE);
+            if ((ex & WS_EX_LAYERED) && (ex & WS_EX_TRANSPARENT)) {
+                continue; // Click-through OSD/overlay
+            }
+            if (ex & WS_EX_LAYERED) {
+                COLORREF crKey = 0;
+                BYTE alpha = 255;
+                DWORD lwaFlags = 0;
+                if (GetLayeredWindowAttributes(cur, &crKey, &alpha, &lwaFlags) &&
+                    (lwaFlags & LWA_ALPHA) && alpha == 0) {
+                    continue;
+                }
+            }
+            wchar_t cls[128]{};
+            if (GetClassNameW(cur, cls, ARRAYSIZE(cls))) {
+                if (_wcsicmp(cls, L"Progman") == 0 ||
+                    _wcsicmp(cls, L"WorkerW") == 0 ||
+                    _wcsicmp(cls, L"Shell_TrayWnd") == 0 ||
+                    _wcsicmp(cls, L"Shell_SecondaryTrayWnd") == 0 ||
+                    _wcsicmp(cls, L"TopLevelWindowForOverflowXamlIsland") == 0 ||
+                    _wcsicmp(cls, L"ShellUXFrameWindowClass") == 0 ||
+                    _wcsicmp(cls, L"Shell_InputSwitchTopLevelWindow") == 0 ||
+                    _wcsicmp(cls, L"Shell_InputSwitchDismissOverlay") == 0 ||
+                    _wcsicmp(cls, L"XamlExplorerHostIslandWindow") == 0 ||
+                    _wcsicmp(cls, L"Xaml_WindowedPopupClass") == 0 ||
+                    _wcsicmp(cls, L"EdgeUiInputTopWndClass") == 0 ||
+                    _wcsicmp(cls, L"EdgeUiInputWndClass") == 0 ||
+                    _wcsicmp(cls, L"tooltips_class32") == 0 ||
+                    _wcsicmp(cls, L"IME") == 0 ||
+                    _wcsicmp(cls, L"MSCTFIME UI") == 0 ||
+                    _wcsicmp(cls, kRendererWndClass) == 0 ||
+                    _wcsicmp(cls, kTaskbarWndClass) == 0 ||
+                    _wcsicmp(cls, L"LiquidGlassPanelsTrayWnd") == 0) {
+                    continue;
+                }
+            }
+            RECT wr{};
+            if (FAILED(DwmGetWindowAttribute(cur, DWMWA_EXTENDED_FRAME_BOUNDS, &wr, sizeof(wr)))) {
+                if (!GetWindowRect(cur, &wr)) continue;
+            }
+            if (wr.left <= visL + 12 && wr.right >= visR - 12 &&
+                wr.top <= visT + 6 && wr.bottom >= visB - 6 &&
+                (wr.bottom - wr.top) >= (monH / 2)) {
+                if (IsShellOverlayProcess(cur, ex)) continue;
+                if (outBlockerCls) *outBlockerCls = cls;
+                return true;
+            }
+        }
+        return false;
     }
 
     void CommitIfNeeded() {
@@ -736,11 +886,11 @@ public:
             if (haveGpuTs) d3dCtx_->End(tsStart_.get());
             QueryPerformanceCounter(&t0);
             for (int i = 0; i < 10; ++i) {
-                blurDirty_ = true;
-                blurredRegion_ = RECT{0, 0, 0, 0};
+                blurDirtyTb_ = true;
+                blurredRegionTb_ = RECT{0, 0, 0, 0};
                 RenderToTargetLocked(tbList, cfg, tbBackRtv_.get(), swapChainTb_.get(),
                                      0.0f, static_cast<float>(tbTop_ - monRect_.top),
-                                     static_cast<float>(monW_), static_cast<float>(tbH_), &tbClearState_);
+                                     static_cast<float>(monW_), static_cast<float>(tbH_), &tbClearState_, false);
             }
             QueryPerformanceCounter(&t1);
             if (haveGpuTs) d3dCtx_->End(tsEnd_.get());
@@ -853,12 +1003,14 @@ public:
                 mediaCard.cornerRadiusPx = 36.0f; mediaCard.opacity = 1.0f; mediaCard.kind = PANEL_MEDIA_CONTROLS; mediaCard.flags = 1u;
                 std::vector<PanelCard> popList{ccCard, mediaCard};
 
+                blurDirtyPopup_ = true;
+                blurredRegionPopup_ = RECT{0, 0, 0, 0};
                 LARGE_INTEGER freq{}, pt0{}, pt1{};
                 QueryPerformanceFrequency(&freq);
                 QueryPerformanceCounter(&pt0);
                 for (int i = 0; i < 30; ++i) {
                     RenderToTargetLocked(popList, cfg, popupBackRtv_.get(), swapChainPopup_.get(),
-                                         0.0f, 0.0f, static_cast<float>(monW_), static_cast<float>(popupH_), &popupClearState_);
+                                         0.0f, 0.0f, static_cast<float>(monW_), static_cast<float>(popupH_), &popupClearState_, true);
                 }
                 QueryPerformanceCounter(&pt1);
                 popCpuAvgMs = (static_cast<double>(pt1.QuadPart - pt0.QuadPart) * 1000.0) /
@@ -1008,7 +1160,7 @@ public:
                 }
                 RenderToTargetLocked(cachedTbCards_, cachedCfg_, tbBackRtv_.get(), swapChainTb_.get(),
                                      0.0f, static_cast<float>(tbTop_ - monRect_.top),
-                                     static_cast<float>(monW_), static_cast<float>(tbH_), &tbClearState_);
+                                     static_cast<float>(monW_), static_cast<float>(tbH_), &tbClearState_, false);
                 CopyAccumToTbSnapLocked();
                 QueryPerformanceCounter(&t1);
                 perfRenderCpuSumMs_ += (static_cast<double>(t1.QuadPart - t0.QuadPart) * 1000.0) / static_cast<double>(freq.QuadPart);
@@ -1063,22 +1215,19 @@ public:
         }
 
         uint64_t nowMs = GetTickCount64();
-        bool fadeAnimating = false;
         std::vector<PanelCard> outCards;
         outCards.reserve(cards.size());
-        std::unordered_map<uint64_t, uint64_t> nextFades;
         for (const auto& ac : cards) {
-            PanelCard c = ac.card;
-            uint64_t key = (static_cast<uint64_t>(c.kind) << 32) ^ (c.hostHwnd & 0xFFFFFFFFull);
-            auto it = popupFadeStartMs_.find(key);
-            uint64_t startMs = (it != popupFadeStartMs_.end()) ? it->second : nowMs;
-            nextFades[key] = startMs;
-            if (nowMs - startMs < 95) fadeAnimating = true;
-            float fade = (std::clamp)(static_cast<float>(nowMs - startMs) / 90.0f, 0.25f, 1.0f);
-            c.opacity *= fade;
-            outCards.push_back(c);
+            outCards.push_back(ac.card);
         }
-        popupFadeStartMs_.swap(nextFades);
+        auto cardLayer = [](uint32_t kind) -> int {
+            if (kind == PANEL_START || kind == PANEL_SEARCH) return 0;
+            if (kind == PANEL_START_FLYOUT || kind == PANEL_TOAST) return 2;
+            return 1;
+        };
+        std::stable_sort(outCards.begin(), outCards.end(), [&](const PanelCard& a, const PanelCard& b) {
+            return cardLayer(a.kind) < cardLayer(b.kind);
+        });
 
         auto popupCardsEqual = [](const std::vector<PanelCard>& a, const std::vector<PanelCard>& b) -> bool {
             if (a.size() != b.size()) return false;
@@ -1123,7 +1272,14 @@ public:
             }
 
             bool geomChanged = !popupCardsEqual(lastPopupOutCards_, outCards);
-            outAnimating = geomChanged || fadeAnimating || forceRedraw || !wasPopupShown;
+            outAnimating = geomChanged || forceRedraw || !wasPopupShown;
+
+            if (outAnimating) {
+                popupAnimUntilMs_ = nowMs + 80;
+                popupUiAnimating_.store(true);
+            } else if (nowMs >= popupAnimUntilMs_) {
+                popupUiAnimating_.store(false);
+            }
 
             if (!accumInitialized_ || !accumCaptureSrv_) return false;
             if (!EnsurePopupDiffTargetsLocked()) return false;
@@ -1140,7 +1296,7 @@ public:
                     }
                 }
                 RenderToTargetLocked(outCards, cfg, popupBackRtv_.get(), swapChainPopup_.get(),
-                                     0.0f, 0.0f, static_cast<float>(monW_), static_cast<float>(popupH_), &popupClearState_);
+                                     0.0f, 0.0f, static_cast<float>(monW_), static_cast<float>(popupH_), &popupClearState_, true);
                 QueryPerformanceCounter(&t1);
                 perfRenderCpuSumMs_ += (static_cast<double>(t1.QuadPart - t0.QuadPart) * 1000.0) / static_cast<double>(freq.QuadPart);
                 perfRenderSamples_++;
@@ -1152,11 +1308,11 @@ public:
                 popupIdleDiffInFlight_.store(false);
                 popupActiveDiffPending_ = false;
                 popupIdleSnapFresh_ = false;
+                hasLastPopupSnap_ = false;
                 renderPopupNow();
                 if (!wasPopupShown) {
                     d3dCtx_->Flush();
                 }
-                CopyAccumToPopupSnapLocked(popupBounds);
                 popupActiveUntilMs_ = nowMs + 350;
                 lastPopupRenderedDirtySeq_ = popupDirtySeq_.load();
                 lastPopupRenderMs_ = nowMs;
@@ -1300,6 +1456,14 @@ private:
             if (IsWindowAbove(hwnd, insertAfter)) needZ = true;
         }
         if (needZ) {
+            if (insertAfter != HWND_TOPMOST && insertAfter != HWND_BOTTOM && IsWindow(insertAfter)) {
+                bool targetTopmost = (GetWindowLongPtrW(insertAfter, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+                bool selfTopmost = (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+                if (!targetTopmost && selfTopmost) {
+                    SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0,
+                                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+                }
+            }
             UINT flags = SWP_NOACTIVATE | SWP_NOOWNERZORDER | (vis ? 0u : SWP_SHOWWINDOW);
             SetWindowPos(hwnd, insertAfter, x, y, w, h, flags);
             shown = true;
@@ -1325,7 +1489,7 @@ private:
     };
 
     RECT ComputeCardBounds(const std::vector<PanelCard>& cards, const GlassConfig& cfg, int minYClamp, int maxYClamp) const {
-        float pad = std::ceil((std::max)(cfg.bezelWidthDip, cfg.refractionStrengthDip) * dpiScale_ + 16.0f);
+        float pad = std::ceil((std::max)(8.0f, cfg.blurRadiusDip * dpiScale_ * 3.5f) + 8.0f);
         if (cards.empty()) {
             return RECT{0, minYClamp, monW_, maxYClamp};
         }
@@ -1421,6 +1585,10 @@ private:
                             frame0Full_ = true;
                             tbDirtyHit = true;
                             if (hasPopupDirtyBounds_) popupDirtyHit = true;
+                            blurDirtyPopup_ = true;
+                            blurredRegionPopup_ = RECT{0, 0, 0, 0};
+                            blurDirtyTb_ = true;
+                            blurredRegionTb_ = RECT{0, 0, 0, 0};
                             if (!frame0Logged_) {
                                 frame0Logged_ = true;
                                 if (!dirtyRects.empty()) {
@@ -1432,6 +1600,7 @@ private:
                                 }
                             }
                         } else if (hasDirtyInfo) {
+                            int32_t bm = static_cast<int32_t>(std::ceil((std::max)(16.0f, cachedCfg_.blurRadiusDip * dpiScale_ * 3.5f)));
                             for (const auto& dr : dirtyRects) {
                                 int32_t l = (std::clamp)(static_cast<int32_t>(dr.left), 0, static_cast<int32_t>(maxW));
                                 int32_t t = (std::clamp)(static_cast<int32_t>(dr.top), 0, static_cast<int32_t>(maxH));
@@ -1443,6 +1612,19 @@ private:
                                 d3dCtx_->CopySubresourceRegion(accumCaptureTex_.get(), 0,
                                                                static_cast<UINT>(l), static_cast<UINT>(t), 0,
                                                                frameTex.get(), 0, &box);
+                                int32_t dl = l - bm, dt = t - bm, drx = r + bm, db = b + bm;
+                                if (!blurDirtyPopup_ &&
+                                    drx > blurredRegionPopup_.left && dl < blurredRegionPopup_.right &&
+                                    db > blurredRegionPopup_.top && dt < blurredRegionPopup_.bottom) {
+                                    blurDirtyPopup_ = true;
+                                    blurredRegionPopup_ = RECT{0, 0, 0, 0};
+                                }
+                                if (!blurDirtyTb_ &&
+                                    drx > blurredRegionTb_.left && dl < blurredRegionTb_.right &&
+                                    db > blurredRegionTb_.top && dt < blurredRegionTb_.bottom) {
+                                    blurDirtyTb_ = true;
+                                    blurredRegionTb_ = RECT{0, 0, 0, 0};
+                                }
                                 if (r > tbBounds.left && l < tbBounds.right && b > tbBounds.top && t < tbBounds.bottom) {
                                     tbDirtyHit = true;
                                     if (selfTestWatchDirty_.load()) {
@@ -1464,6 +1646,10 @@ private:
                             }
                             tbDirtyHit = true;
                             if (hasPopupDirtyBounds_) popupDirtyHit = true;
+                            blurDirtyPopup_ = true;
+                            blurredRegionPopup_ = RECT{0, 0, 0, 0};
+                            blurDirtyTb_ = true;
+                            blurredRegionTb_ = RECT{0, 0, 0, 0};
                         }
 
                         uint64_t seq = frameSeq_.fetch_add(1) + 1;
@@ -1484,7 +1670,7 @@ private:
             if (popupDirtyHit) {
                 popupDirtySeq_.fetch_add(1);
             }
-            if (tbShown_.load() && !tbUiAnimating_.load()) {
+            if (tbShown_.load() && !tbUiAnimating_.load() && !popupUiAnimating_.load()) {
                 std::lock_guard<std::mutex> lock(d3dMutex_);
                 if (!stoppingCapture_.load() && !cachedTbCards_.empty() && accumInitialized_ && accumCaptureSrv_) {
                     RenderTaskbarFromCallbackLocked(tbDirtyHit);
@@ -1526,7 +1712,7 @@ private:
             }
             RenderToTargetLocked(cachedTbCards_, cachedCfg_, tbBackRtv_.get(), swapChainTb_.get(),
                                  0.0f, static_cast<float>(tbTop_ - monRect_.top),
-                                 static_cast<float>(monW_), static_cast<float>(tbH_), &tbClearState_);
+                                 static_cast<float>(monW_), static_cast<float>(tbH_), &tbClearState_, false);
             QueryPerformanceCounter(&t1);
             perfRenderCpuSumMs_ += (static_cast<double>(t1.QuadPart - t0.QuadPart) * 1000.0) / static_cast<double>(freq.QuadPart);
             perfRenderSamples_++;
@@ -1632,7 +1818,7 @@ private:
                                  ID3D11ShaderResourceView* snapSrv) {
         if (slot < 0 || slot >= 2 || !diffQueries_[slot] || !diffRtv_ || !accumCaptureSrv_ || !snapSrv || cards.empty()) return;
 
-        float pad = std::ceil((std::max)(cfg.bezelWidthDip, cfg.refractionStrengthDip) * dpiScale_ + 16.0f);
+        float pad = std::ceil((std::max)(8.0f, cfg.blurRadiusDip * dpiScale_ * 3.5f) + 8.0f);
         float minX = static_cast<float>(monW_), minY = static_cast<float>(monH_);
         float maxX = 0.0f, maxY = static_cast<float>(tbCapTop_);
         for (const auto& c : cards) {
@@ -1803,7 +1989,7 @@ private:
             td.Height = static_cast<UINT>(h);
             td.MipLevels = 1;
             td.ArraySize = 1;
-            td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+            td.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
             td.SampleDesc.Count = 1;
             td.Usage = D3D11_USAGE_DEFAULT;
             td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
@@ -1814,15 +2000,17 @@ private:
         };
         if (!makeRT(blurW_, blurH_, blurTmpTex_, blurTmpRtv_, blurTmpSrv_)) return false;
         if (!makeRT(blurW_, blurH_, blurTex_, blurRtv_, blurSrv_)) return false;
-        blurDirty_ = true;
-        blurredRegion_ = RECT{0, 0, 0, 0};
+        blurDirtyPopup_ = true;
+        blurredRegionPopup_ = RECT{0, 0, 0, 0};
+        blurDirtyTb_ = true;
+        blurredRegionTb_ = RECT{0, 0, 0, 0};
         return true;
     }
 
     void RenderToTargetLocked(const std::vector<PanelCard>& cards, const GlassConfig& cfg,
                               ID3D11RenderTargetView* targetRtv, IDXGISwapChain1* swapChain,
                               float vpOriginX, float vpOriginY, float vpW, float vpH,
-                              SwapClearState* clearState = nullptr) {
+                              SwapClearState* clearState = nullptr, bool isPopupTarget = false) {
         if (!targetRtv || !swapChain || !accumCaptureSrv_) return;
 
         GlassCB cb{};
@@ -1845,6 +2033,8 @@ private:
         cb.specularStrength = cfg.specularStrength;
         cb.shadowAlpha = cfg.shadowAlpha;
         cb.shadowRadiusPx = cfg.shadowRadiusDip * dpiScale_;
+        cb.invBlurRes[0] = 1.0f / static_cast<float>((std::max)(1, blurW_));
+        cb.invBlurRes[1] = 1.0f / static_cast<float>((std::max)(1, blurH_));
 
         uint32_t count = static_cast<uint32_t>((std::min<size_t>)(cards.size(), 8));
         cb.cardCount = count;
@@ -1860,7 +2050,7 @@ private:
             cb.cards[i].params[3] = 0.0f;
         }
 
-        bool useInline = (cb.blurPx <= 5.0f);
+        bool useInline = (cb.blurPx < 0.1f);
         if (!useInline && !EnsureBlurTargets()) {
             useInline = true;
         }
@@ -1880,31 +2070,32 @@ private:
         D3D11_VIEWPORT vpOut{0.0f, 0.0f, vpW, vpH, 0.0f, 1.0f};
         ID3D11ShaderResourceView* nullSrvs[2] = {nullptr, nullptr};
 
+        bool& dirtyRef = isPopupTarget ? blurDirtyPopup_ : blurDirtyTb_;
+        RECT& regionRef = isPopupTarget ? blurredRegionPopup_ : blurredRegionTb_;
+
         if (!useInline) {
-            D3D11_VIEWPORT vpHalf{0.0f, 0.0f, static_cast<float>(blurW_), static_cast<float>(blurH_), 0.0f, 1.0f};
-            int pad = static_cast<int>(std::ceil((std::max)(cb.bezelPx, cb.blurPx * 3.0f) + 24.0f));
+            D3D11_VIEWPORT vpBlur{0.0f, 0.0f, static_cast<float>(blurW_), static_cast<float>(blurH_), 0.0f, 1.0f};
+            float padPx = (std::max)(8.0f, cb.blurPx * 3.5f) + 12.0f;
             RECT needRect{blurW_, blurH_, 0, 0};
             for (uint32_t i = 0; i < count; ++i) {
-                needRect.left   = (std::min)(needRect.left,   static_cast<LONG>(std::floor(cb.cards[i].rect[0])) - pad);
-                needRect.top    = (std::min)(needRect.top,    static_cast<LONG>(std::floor(cb.cards[i].rect[1])) - pad);
-                needRect.right  = (std::max)(needRect.right,  static_cast<LONG>(std::ceil(cb.cards[i].rect[2]))  + pad);
-                needRect.bottom = (std::max)(needRect.bottom, static_cast<LONG>(std::ceil(cb.cards[i].rect[3]))  + pad);
+                needRect.left   = (std::min)(needRect.left,   static_cast<LONG>(std::floor(cb.cards[i].rect[0] - padPx)));
+                needRect.top    = (std::min)(needRect.top,    static_cast<LONG>(std::floor(cb.cards[i].rect[1] - padPx)));
+                needRect.right  = (std::max)(needRect.right,  static_cast<LONG>(std::ceil(cb.cards[i].rect[2] + padPx)));
+                needRect.bottom = (std::max)(needRect.bottom, static_cast<LONG>(std::ceil(cb.cards[i].rect[3] + padPx)));
             }
             needRect.left   = (std::clamp)(needRect.left,   0L, static_cast<LONG>(blurW_));
             needRect.top    = (std::clamp)(needRect.top,    0L, static_cast<LONG>(blurH_));
             needRect.right  = (std::clamp)(needRect.right,  0L, static_cast<LONG>(blurW_));
             needRect.bottom = (std::clamp)(needRect.bottom, 0L, static_cast<LONG>(blurH_));
 
-            uint64_t curSeq = activeFrameSeq_;
-            bool newFrame = (curSeq != lastBlurredFrameSeq_ || blurDirty_);
-            bool covered = !newFrame &&
-                           (blurredRegion_.left <= needRect.left &&
-                            blurredRegion_.top <= needRect.top &&
-                            blurredRegion_.right >= needRect.right &&
-                            blurredRegion_.bottom >= needRect.bottom);
+            bool covered = !dirtyRef &&
+                           (regionRef.left <= needRect.left &&
+                            regionRef.top <= needRect.top &&
+                            regionRef.right >= needRect.right &&
+                            regionRef.bottom >= needRect.bottom);
 
             if (!covered && needRect.right > needRect.left && needRect.bottom > needRect.top) {
-                int vPad = static_cast<int>(std::ceil(cb.blurPx * 3.0f + 6.0f));
+                int vPad = static_cast<int>(std::ceil((std::max)(12.0f, cb.blurPx * 3.5f) + 6.0f));
                 RECT hScissor{
                     needRect.left,
                     (std::max)(0L, needRect.top - vPad),
@@ -1913,7 +2104,7 @@ private:
                 };
 
                 d3dCtx_->RSSetState(rsScissor_.get());
-                d3dCtx_->RSSetViewports(1, &vpHalf);
+                d3dCtx_->RSSetViewports(1, &vpBlur);
                 d3dCtx_->PSSetShader(psBlur_.get(), nullptr, 0);
 
                 cb.blurDir[0] = 1.0f; cb.blurDir[1] = 0.0f;
@@ -1938,22 +2129,14 @@ private:
 
                 d3dCtx_->RSSetState(nullptr);
 
-                if (newFrame) {
-                    blurredRegion_ = needRect;
-                } else {
-                    blurredRegion_.left   = (std::min)(blurredRegion_.left,   needRect.left);
-                    blurredRegion_.top    = (std::min)(blurredRegion_.top,    needRect.top);
-                    blurredRegion_.right  = (std::max)(blurredRegion_.right,  needRect.right);
-                    blurredRegion_.bottom = (std::max)(blurredRegion_.bottom, needRect.bottom);
-                }
-                lastBlurredFrameSeq_ = curSeq;
-                blurDirty_ = false;
+                regionRef = needRect;
+                dirtyRef = false;
             } else {
                 UpdateCB(cb);
             }
         } else {
             UpdateCB(cb);
-            blurDirty_ = false;
+            dirtyRef = false;
         }
 
         // Tight scissored composite around active cards + shadows (computed BEFORE clear for ClearView)
@@ -2143,7 +2326,7 @@ private:
         if (FAILED(d3dDevice_->CreatePixelShader(blurBlob->GetBufferPointer(), blurBlob->GetBufferSize(), nullptr, psBlur_.put()))) return false;
         if (FAILED(d3dDevice_->CreatePixelShader(compBlob->GetBufferPointer(), compBlob->GetBufferSize(), nullptr, psComposite_.put()))) return false;
         if (FAILED(d3dDevice_->CreatePixelShader(diffBlob->GetBufferPointer(), diffBlob->GetBufferSize(), nullptr, psDiff_.put()))) return false;
-        LogLine(logEnabled_, L"HLSL v3.4 shaders compiled cleanly");
+        LogLine(logEnabled_, L"HLSL v3.15 shaders compiled cleanly");
         return true;
     }
 
@@ -2188,8 +2371,10 @@ private:
         popupDiffRtTex_ = nullptr; popupDiffRtv_ = nullptr;
         popupDiffQueries_[0] = nullptr; popupDiffQueries_[1] = nullptr;
         tsDisjoint_ = nullptr; tsStart_ = nullptr; tsEnd_ = nullptr;
-        blurDirty_ = true;
-        blurredRegion_ = RECT{0, 0, 0, 0};
+        blurDirtyPopup_ = true;
+        blurredRegionPopup_ = RECT{0, 0, 0, 0};
+        blurDirtyTb_ = true;
+        blurredRegionTb_ = RECT{0, 0, 0, 0};
     }
 
     bool MakeSwapChainLocked(int w, int h, winrt::com_ptr<IDXGISwapChain1>& sc,
@@ -2295,7 +2480,10 @@ private:
         swapH_ = monH_;
         swapPopupH_ = popupH_;
         swapTbH_ = tbH_;
-        blurDirty_ = true;
+        blurDirtyPopup_ = true;
+        blurredRegionPopup_ = RECT{0, 0, 0, 0};
+        blurDirtyTb_ = true;
+        blurredRegionTb_ = RECT{0, 0, 0, 0};
         hasLastTbSnap_ = false;
         if (dcompDirty_ && dcompDevice_) {
             dcompDevice_->Commit();
@@ -2331,6 +2519,7 @@ private:
     std::atomic<bool> popupShown_{false};
     std::atomic<bool> tbShown_{false};
     std::atomic<bool> tbUiAnimating_{false};
+    std::atomic<bool> popupUiAnimating_{false};
     bool dcompDirty_ = false;
     bool forceReportOnly_ = false;
     int configuredDirtyMode_ = -1;
@@ -2350,7 +2539,6 @@ private:
     SmoothedPill traySmooth_{};
     SwapClearState popupClearState_{};
     SwapClearState tbClearState_{};
-    std::unordered_map<uint64_t, uint64_t> popupFadeStartMs_;
     std::vector<PanelCard> cachedTbCards_;
     std::vector<PanelCard> lastPopupOutCards_;
     RECT cachedPopupDirtyBounds_{0, 0, 0, 0};
@@ -2388,6 +2576,7 @@ private:
     bool hasLastPopupSnap_ = false;
     bool popupIdleSnapFresh_ = false;
     uint64_t popupActiveUntilMs_ = 0;
+    uint64_t popupAnimUntilMs_ = 0;
     bool popupActiveDiffPending_ = false;
     uint64_t lastPopupActiveDiffCheckMs_ = 0;
     uint64_t lastPopupRenderedDirtySeq_ = 0;
@@ -2399,10 +2588,13 @@ private:
     double perfRenderCpuSumMs_ = 0.0;
     uint64_t perfRenderSamples_ = 0;
 
-    uint64_t lastBlurredFrameSeq_ = static_cast<uint64_t>(-1);
-    bool blurDirty_ = true;
-    RECT blurredRegion_{0, 0, 0, 0};
+    bool blurDirtyPopup_ = true;
+    RECT blurredRegionPopup_{0, 0, 0, 0};
+    bool blurDirtyTb_ = true;
+    RECT blurredRegionTb_{0, 0, 0, 0};
     std::mutex d3dMutex_;
+    std::mutex wakePidMutex_;
+    std::vector<uint32_t> wakePids_;
 
     winrt::com_ptr<ID3D11Device> d3dDevice_;
     winrt::com_ptr<ID3D11DeviceContext> d3dCtx_;

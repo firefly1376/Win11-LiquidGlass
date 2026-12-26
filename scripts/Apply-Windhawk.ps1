@@ -8,8 +8,8 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
-$BridgeVersion = '3.1.3'
-$BridgeDllName = "local@liquid-glass-panel-bridge_${BridgeVersion}_301003.dll"
+$BridgeVersion = '3.1.8'
+$BridgeDllName = "local@liquid-glass-panel-bridge_${BridgeVersion}_301008.dll"
 $BaseDir = Split-Path -Parent $PSScriptRoot
 $LogDir = Join-Path $BaseDir 'logs'
 New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
