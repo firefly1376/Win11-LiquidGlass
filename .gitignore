@@ -1,0 +1,25 @@
+# Build outputs & binaries (distributed via GitHub Releases)
+bin/
+build/
+dist/
+*.exe
+*.dll
+*.obj
+*.pdb
+*.rsp
+*.zip
+
+# Local runtime logs, registry backups, and debug captures
+logs/
+backup/
+debug/
+*.log
+*.reg
+
+# Retired local third-party mod (not part of this repo)
+mods/local@taskbar-liquid-glass-islands.wh.cpp
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+.vscode/
