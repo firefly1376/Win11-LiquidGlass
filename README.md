@@ -137,6 +137,30 @@ ShellExperienceHost.exe ─────┘         ▼
 
 ---
 
+## 🐛 问题反馈 / Issue 提交规范
+
+提交 Issue 时请尽量提供以下信息，方便快速定位问题：
+
+1. **系统环境信息**
+   - Windows 11 版本与完整内部版本号（运行 `winver` 或 `ver` 查看，例如 `26H2 / Build 26320.10270`）
+   - 分辨率、刷新率、DPI 缩放比例（例如 `2560×1600 @ 240Hz, 150%`）
+   - 显卡型号（如核显 / 独显双卡环境请同时注明）与 Windhawk 版本
+   - 同时运行的相关美化或壁纸软件（如 Wallpaper Engine、TranslucentTB、StartAllBack 或其他 Windhawk Mod）
+2. **复现步骤与现象**
+   - 写清具体操作顺序（例如：*先按 `Win+A` 打开并关闭控制中心，再点击右下角 `^` 折叠图标*）
+   - 明确问题属于**视觉渲染异常**、**掉帧卡顿**还是**点击/悬停无响应**
+   - 若为视觉问题，建议附**手机实拍照片或短视频**（因 `WDA_EXCLUDEFROMCAPTURE` 设计，常规系统截屏/录屏拍不到液态玻璃层）
+3. **关键日志**
+   - `logs\renderer.log`：截取复现前后约 **100 行**（尽量包含 `Bridge connections`、`diag`、`Perf:` 行）
+   - 安装或卸载异常：附上 `logs\apply.log` 或 `logs\rollback.log`
+   - 若面板未被识别或命中异常：可在 Windhawk 中打开 `local@liquid-glass-panel-bridge` 设置，临时启用 **`enableDiagLog: true`**，复现后附上 `%TEMP%\LiquidGlass_bridge_diag.log`（排查完毕后建议重新关闭）
+4. **自检结果**
+   - 右键系统托盘图标退出 `LiquidGlassPanels.exe`，在项目目录运行 `bin\LiquidGlassPanels.exe --self-test`，并贴出 `logs\renderer.log` 末尾的 `SELF-TEST` 摘要行。
+5. **隐私提示**
+   - 上传日志或图片前，请自行检查并脱敏用户名、个人路径及敏感窗口标题。
+
+---
+
 ## 📄 License
 
 [MIT License](LICENSE) © 2026 Qinyue Tang (firefly1376)

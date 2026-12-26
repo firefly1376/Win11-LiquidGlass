@@ -51,11 +51,23 @@ struct AppState {
     std::vector<lgp::PanelCard> lastTbCards;
     size_t lastConnCount = static_cast<size_t>(-1);
     NOTIFYICONDATAW nid{};
+    bool trayAdded = false;
+    HWND lastShellTrayHwnd = nullptr;
 };
 
 static AppState* g_app = nullptr;
+static UINT g_wmTaskbarCreated = 0;
 
 static LRESULT CALLBACK TrayWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (g_wmTaskbarCreated != 0 && msg == g_wmTaskbarCreated && g_app && g_app->nid.hWnd) {
+        BOOL ok = Shell_NotifyIconW(NIM_ADD, &g_app->nid);
+        if (!ok) ok = Shell_NotifyIconW(NIM_MODIFY, &g_app->nid);
+        g_app->trayAdded = (ok != FALSE);
+        g_app->lastShellTrayHwnd = FindWindowW(L"Shell_TrayWnd", nullptr);
+        lgp::LogLine(g_app->cfg.logDiagnostics, L"Tray icon re-added on TaskbarCreated: ok=%d shellTray=0x%p",
+                     ok ? 1 : 0, g_app->lastShellTrayHwnd);
+        return 0;
+    }
     if (msg == WM_TRAYICON && lp == WM_RBUTTONUP && g_app) {
         HMENU menu = CreatePopupMenu();
         AppendMenuW(menu, MF_STRING, ID_TRAY_TOGGLE,
@@ -217,6 +229,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR lpCmdLine, int) {
     lgp::LogLine(app.cfg.logDiagnostics, L"Tray icon loaded: embedded=%d (%dx%d)",
                  ownsTrayIcon ? 1 : 0, smCx, smCy);
 
+    g_wmTaskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
+
     WNDCLASSEXW twc{};
     twc.cbSize = sizeof(twc);
     twc.lpfnWndProc = TrayWndProc;
@@ -225,9 +239,15 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR lpCmdLine, int) {
     twc.hIconSm = hTrayIcon;
     twc.lpszClassName = L"LiquidGlassPanelsTrayWnd";
     RegisterClassExW(&twc);
-    HWND trayHwnd = CreateWindowExW(0, twc.lpszClassName, L"LiquidGlassPanelsTray", 0, 0, 0, 0, 0,
-                                    HWND_MESSAGE, nullptr, hInstance, nullptr);
+    // Use a hidden top-level tool window (not HWND_MESSAGE) so we receive TaskbarCreated broadcasts
+    HWND trayHwnd = CreateWindowExW(
+        WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, twc.lpszClassName, L"LiquidGlassPanelsTray",
+        WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, hInstance, nullptr);
     if (trayHwnd) {
+        ChangeWindowMessageFilterEx(trayHwnd, WM_TRAYICON, MSGFLT_ALLOW, nullptr);
+        if (g_wmTaskbarCreated != 0) {
+            ChangeWindowMessageFilterEx(trayHwnd, g_wmTaskbarCreated, MSGFLT_ALLOW, nullptr);
+        }
         app.nid.cbSize = sizeof(app.nid);
         app.nid.hWnd = trayHwnd;
         app.nid.uID = 1;
@@ -235,7 +255,11 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR lpCmdLine, int) {
         app.nid.uCallbackMessage = WM_TRAYICON;
         app.nid.hIcon = hTrayIcon;
         wcscpy_s(app.nid.szTip, L"Liquid Glass v3.5 (Taskbar + Panels)");
-        Shell_NotifyIconW(NIM_ADD, &app.nid);
+        BOOL added = Shell_NotifyIconW(NIM_ADD, &app.nid);
+        app.trayAdded = (added != FALSE);
+        app.lastShellTrayHwnd = FindWindowW(L"Shell_TrayWnd", nullptr);
+        lgp::LogLine(app.cfg.logDiagnostics, L"Tray icon registered: ok=%d shellTray=0x%p",
+                     added ? 1 : 0, app.lastShellTrayHwnd);
     }
 
     uint64_t lastCfgCheckMs = 0;
@@ -256,6 +280,15 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR lpCmdLine, int) {
         uint64_t now = GetTickCount64();
         if (now - lastCfgCheckMs > 1000) {
             lastCfgCheckMs = now;
+            HWND curShellTray = FindWindowW(L"Shell_TrayWnd", nullptr);
+            if (trayHwnd && curShellTray && (!app.trayAdded || curShellTray != app.lastShellTrayHwnd)) {
+                BOOL ok = Shell_NotifyIconW(NIM_ADD, &app.nid);
+                if (!ok) ok = Shell_NotifyIconW(NIM_MODIFY, &app.nid);
+                app.trayAdded = (ok != FALSE);
+                if (ok) app.lastShellTrayHwnd = curShellTray;
+                lgp::LogLine(app.cfg.logDiagnostics, L"Tray icon synced after taskbar change: ok=%d shellTray=0x%p",
+                             ok ? 1 : 0, curShellTray);
+            }
             if (app.cfg.ReloadIfChanged(lgp::GlassConfig::DefaultConfigPath(), app.cfgMtime)) {
                 app.renderer.UpdateConfig(app.cfg);
                 app.renderer.InvalidateBlur();
