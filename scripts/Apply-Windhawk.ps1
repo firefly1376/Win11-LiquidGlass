@@ -3,13 +3,15 @@ param(
     [string]$WindhawkDir = '',
     [switch]$RebuildBridge,
     [switch]$RegisterStartup,
-    [switch]$Launch
+    [switch]$Launch,
+    [switch]$EnableDiagLog,
+    [switch]$CreateDesktopShortcut
 )
 
 $ErrorActionPreference = 'Stop'
 
-$BridgeVersion = '3.1.8'
-$BridgeDllName = "local@liquid-glass-panel-bridge_${BridgeVersion}_301008.dll"
+$BridgeVersion = '3.1.15'
+$BridgeDllName = "local@liquid-glass-panel-bridge_${BridgeVersion}_301015.dll"
 $BaseDir = Split-Path -Parent $PSScriptRoot
 $LogDir = Join-Path $BaseDir 'logs'
 New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
@@ -265,7 +267,7 @@ try {
     Set-RegVal $brPath 'SettingsChangeTime' $nowEpoch 'DWord'
     Set-RegVal $brSet 'excludePanelFromCapture' 1 'DWord'
     Set-RegVal $brSet 'disableControlCenterExclude' 0 'DWord'
-    Set-RegVal $brSet 'enableDiagLog' 0 'DWord'
+    Set-RegVal $brSet 'enableDiagLog' $(if ($EnableDiagLog) { 1 } else { 0 }) 'DWord'
     Write-Host "Configured local@liquid-glass-panel-bridge v$BridgeVersion (explorer + StartMenu + ShellHost + ShellExperienceHost)."
 
     # 6. Restart Windhawk cleanly (injects into running explorer.exe without closing open folders)
@@ -289,6 +291,28 @@ try {
             New-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' `
                 -Name 'LiquidGlassPanels' -Value "`"$rendererExe`"" -PropertyType String -Force | Out-Null
             Write-Host "Registered startup entry: `"$rendererExe`""
+        }
+    }
+
+    if ($CreateDesktopShortcut) {
+        if (-not (Test-Path $rendererExe)) {
+            Write-Host "WARN: Renderer EXE not found for Desktop shortcut: $rendererExe"
+        } else {
+            $desktopDir = [Environment]::GetFolderPath('Desktop')
+            if ($desktopDir -and (Test-Path $desktopDir)) {
+                $shortcutPath = Join-Path $desktopDir 'Win11 Liquid Glass.lnk'
+                $iconPath = Join-Path $BaseDir 'assets\liquid_glass.ico'
+                $wsh = New-Object -ComObject WScript.Shell
+                $sc = $wsh.CreateShortcut($shortcutPath)
+                $sc.TargetPath = $rendererExe
+                $sc.WorkingDirectory = Split-Path -Parent $rendererExe
+                $sc.IconLocation = if (Test-Path $iconPath) { "$iconPath,0" } else { "$rendererExe,0" }
+                $sc.Description = 'Launch Win11 Liquid Glass'
+                $sc.Save()
+                Write-Host "Created Desktop shortcut: $shortcutPath"
+            } else {
+                Write-Host "WARN: Desktop directory could not be resolved."
+            }
         }
     }
 

@@ -1,7 +1,7 @@
 #requires -Version 5.1
 param(
     [string]$WindhawkDir = '',
-    [string]$Version = '1.1.0',
+    [string]$Version = '1.2.0',
     [switch]$RegenerateIcon,
     [switch]$SelfTest,
     [switch]$Package
@@ -9,8 +9,8 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
-$BridgeVersion = '3.1.8'
-$BridgeDllName = "local@liquid-glass-panel-bridge_${BridgeVersion}_301008.dll"
+$BridgeVersion = '3.1.15'
+$BridgeDllName = "local@liquid-glass-panel-bridge_${BridgeVersion}_301015.dll"
 $BaseDir = Split-Path -Parent $PSScriptRoot
 $BuildDir = Join-Path $BaseDir 'build'
 $BinDir = Join-Path $BaseDir 'bin'

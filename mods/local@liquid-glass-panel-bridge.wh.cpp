@@ -2,7 +2,7 @@
 // @id              local@liquid-glass-panel-bridge
 // @name            Liquid Glass Panel Bridge
 // @description     Unified sole XAML consumer for Taskbar Dock, System Tray, Overflow Icons, Start Menu, Control Center, Notification Center, and Toast banners -> LiquidGlassPanels.exe.
-// @version         3.1.8
+// @version         3.1.15
 // @author          Local
 // @include         explorer.exe
 // @include         StartMenuExperienceHost.exe
@@ -44,7 +44,6 @@ Sets `WDA_EXCLUDEFROMCAPTURE` ONLY while `LiquidGlassPanels.exe` is alive and no
 
 #include <Unknwn.h>
 #include <combaseapi.h>
-#include <d2d1.h>
 #include <dwmapi.h>
 #include <initguid.h>
 #include <ocidl.h>
@@ -70,7 +69,6 @@ Sets `WDA_EXCLUDEFROMCAPTURE` ONLY while `LiquidGlassPanels.exe` is alive and no
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.Foundation.Numerics.h>
-#include <winrt/Windows.Graphics.h>
 #include <winrt/Windows.UI.h>
 #include <winrt/Windows.UI.Composition.h>
 #include <winrt/Windows.UI.Core.h>
@@ -84,7 +82,6 @@ Sets `WDA_EXCLUDEFROMCAPTURE` ONLY while `LiquidGlassPanels.exe` is alive and no
 #include <winrt/Windows.UI.Xaml.h>
 
 namespace wf = winrt::Windows::Foundation;
-namespace wg = winrt::Windows::Graphics;
 namespace wui = winrt::Windows::UI;
 namespace wuc = winrt::Windows::UI::Core;
 namespace wucp = winrt::Windows::UI::Composition;
@@ -249,6 +246,7 @@ struct TrackedEntry {
     bool isDockRepeater = false;
     bool isTrayFrame = false;
     bool isMenuFlyout = false;
+    bool flyoutTemplateStyled = false;
     FlyoutOpenAnim flyoutAnim;
     std::shared_ptr<ToastAnimState> toastAnim;
     std::vector<winrt::weak_ref<wux::FrameworkElement>> auxClearEls;
@@ -584,6 +582,11 @@ static void SetHostExcluded(HWND hwnd, bool exclude) {
     std::lock_guard<std::mutex> lock(g_affinityMutex);
     bool already = g_excludedHwnds.count(root) != 0;
     if (exclude && !already) {
+        wchar_t cls[128]{};
+        if (GetClassNameW(root, cls, ARRAYSIZE(cls)) &&
+            _wcsicmp(cls, L"Xaml_WindowedPopupClass") == 0) {
+            return;
+        }
         BOOL ok = SetWindowDisplayAffinity(root, WDA_EXCLUDEFROMCAPTURE);
         if (ok) {
             g_excludedHwnds.insert(root);
@@ -602,15 +605,25 @@ static void SetHostExcluded(HWND hwnd, bool exclude) {
 
 static void RestoreAllAffinities() {
     std::lock_guard<std::mutex> lock(g_affinityMutex);
-    for (HWND h : g_excludedHwnds) {
-        if (IsWindow(h)) {
-            BOOL ok = SetWindowDisplayAffinity(h, WDA_NONE);
-            if (g_target == ProcessTarget::ShellHost) {
-                BridgeLog(L"WDA hwnd=%p exclude=%d ok=%d", h, 0, ok ? 1 : 0);
-            }
+    for (auto it = g_excludedHwnds.begin(); it != g_excludedHwnds.end();) {
+        HWND h = *it;
+        if (!IsWindow(h)) {
+            it = g_excludedHwnds.erase(it);
+            continue;
         }
+        // On Win11 26H2, calling SetWindowDisplayAffinity(WDA_NONE) on a hidden Band-4
+        // ControlCenterWindow can wedge DWM/MIT hit-testing over the tray overflow popup.
+        // Hidden windows are not capturable anyway; defer clearing until visible.
+        if (g_target == ProcessTarget::ShellHost && !IsWindowVisible(h)) {
+            ++it;
+            continue;
+        }
+        BOOL ok = SetWindowDisplayAffinity(h, WDA_NONE);
+        if (g_target == ProcessTarget::ShellHost) {
+            BridgeLog(L"WDA hwnd=%p exclude=%d ok=%d", h, 0, ok ? 1 : 0);
+        }
+        it = g_excludedHwnds.erase(it);
     }
-    g_excludedHwnds.clear();
 }
 
 static void UpdateAffinitiesForActiveHwnds(
@@ -651,27 +664,41 @@ static void ApplyBorderBackground(wux::FrameworkElement const& el, wuxm::Brush c
 
 static void ApplyCornerRadius(wux::FrameworkElement const& el, double r) {
     try {
+        auto isNear = [&](wux::CornerRadius const& c) {
+            return std::fabs(c.TopLeft - r) <= 0.05 &&
+                   std::fabs(c.TopRight - r) <= 0.05 &&
+                   std::fabs(c.BottomRight - r) <= 0.05 &&
+                   std::fabs(c.BottomLeft - r) <= 0.05;
+        };
         wux::CornerRadius cr{r, r, r, r};
-        if (auto b = el.try_as<wuxc::Border>()) b.CornerRadius(cr);
-        else if (auto g = el.try_as<wuxc::Grid>()) g.CornerRadius(cr);
-        else if (auto cp = el.try_as<wuxc::ContentPresenter>()) cp.CornerRadius(cr);
-        else if (auto c = el.try_as<wuxc::Control>()) c.CornerRadius(cr);
+        if (auto b = el.try_as<wuxc::Border>()) { if (!isNear(b.CornerRadius())) b.CornerRadius(cr); }
+        else if (auto g = el.try_as<wuxc::Grid>()) { if (!isNear(g.CornerRadius())) g.CornerRadius(cr); }
+        else if (auto cp = el.try_as<wuxc::ContentPresenter>()) { if (!isNear(cp.CornerRadius())) cp.CornerRadius(cr); }
+        else if (auto c = el.try_as<wuxc::Control>()) { if (!isNear(c.CornerRadius())) c.CornerRadius(cr); }
     } catch (...) {}
 }
 
 static void ApplyBorderLine(wux::FrameworkElement const& el, double thickness, wuxm::Brush const& brush) {
     try {
+        auto alreadyZero = [](wux::Thickness const& cur) {
+            return std::fabs(cur.Left) <= 0.05 && std::fabs(cur.Top) <= 0.05 &&
+                   std::fabs(cur.Right) <= 0.05 && std::fabs(cur.Bottom) <= 0.05;
+        };
         wux::Thickness t{thickness, thickness, thickness, thickness};
         if (auto b = el.try_as<wuxc::Border>()) {
+            if (thickness <= 0.0 && alreadyZero(b.BorderThickness())) return;
             b.BorderThickness(t);
             if (thickness > 0.0 && brush) b.BorderBrush(brush);
         } else if (auto g = el.try_as<wuxc::Grid>()) {
+            if (thickness <= 0.0 && alreadyZero(g.BorderThickness())) return;
             g.BorderThickness(t);
             if (thickness > 0.0 && brush) g.BorderBrush(brush);
         } else if (auto cp = el.try_as<wuxc::ContentPresenter>()) {
+            if (thickness <= 0.0 && alreadyZero(cp.BorderThickness())) return;
             cp.BorderThickness(t);
             if (thickness > 0.0 && brush) cp.BorderBrush(brush);
         } else if (auto c = el.try_as<wuxc::Control>()) {
+            if (thickness <= 0.0 && alreadyZero(c.BorderThickness())) return;
             c.BorderThickness(t);
             if (thickness > 0.0 && brush) c.BorderBrush(brush);
         }
@@ -679,7 +706,9 @@ static void ApplyBorderLine(wux::FrameworkElement const& el, double thickness, w
 }
 
 static void ClearShadow(wux::UIElement const& el) {
-    try { el.Shadow(nullptr); } catch (...) {}
+    try {
+        if (el.Shadow() != nullptr) el.Shadow(nullptr);
+    } catch (...) {}
 }
 
 static bool HasAncestorName(wux::DependencyObject const& obj, std::wstring_view targetName, int maxDepth = 5) {
@@ -731,6 +760,11 @@ static double DefaultRadiusForKind(uint32_t kind) {
     }
 }
 
+static constexpr uint8_t kStartFlyoutBgA = 0x5C;
+static constexpr uint8_t kStartFlyoutBgR = 0x10;
+static constexpr uint8_t kStartFlyoutBgG = 0x14;
+static constexpr uint8_t kStartFlyoutBgB = 0x1E;
+
 static void StyleCanvasForRendererState(wux::FrameworkElement const& el, uint32_t kind, bool rendererAlive) {
     // CRITICAL: WS_EX_NOREDIRECTIONBITMAP windows (Overflow, InputSwitcher, Xaml_WindowedPopupClass)
     // require alpha >= 1 (#01000000) so DWM/MIT hit-testing does not pass clicks straight through.
@@ -750,8 +784,11 @@ static void StyleCanvasForRendererState(wux::FrameworkElement const& el, uint32_
                 }
             } catch (...) {}
         }
-    } else if (kind == PANEL_INPUT_SWITCHER || kind == PANEL_START_FLYOUT) {
+    } else if (kind == PANEL_INPUT_SWITCHER) {
         ApplyBorderBackground(el, MakeBrush(1, 0, 0, 0));
+        try { el.IsHitTestVisible(true); } catch (...) {}
+    } else if (kind == PANEL_START_FLYOUT) {
+        ApplyBorderBackground(el, MakeBrush(kStartFlyoutBgA, kStartFlyoutBgR, kStartFlyoutBgG, kStartFlyoutBgB));
         try { el.IsHitTestVisible(true); } catch (...) {}
     } else {
         ApplyBorderBackground(el, MakeBrush(0, 0, 0, 0));
@@ -782,6 +819,31 @@ static void EnsureElementBrushArgb(wux::FrameworkElement const& el, uint8_t a, u
     else if (auto ct = el.try_as<wuxc::Control>()) checkAndSet(ct);
 }
 
+static void StyleFlyoutBorderElement(wux::FrameworkElement const& fe, bool rendererAlive) {
+    auto br = fe.try_as<wuxc::Border>();
+    bool isWrapper = false;
+    if (br) {
+        try { isWrapper = (br.Child() != nullptr); } catch (...) {}
+    }
+    if (!isWrapper) {
+        // Front sibling overlay border (drawn ABOVE ScrollViewer & MenuFlyoutItems):
+        // MUST have null Background and IsHitTestVisible=false so it never blocks pointer input or occludes text.
+        if (br) {
+            try { if (br.Background()) br.Background(wuxm::Brush{nullptr}); } catch (...) {}
+        } else {
+            ApplyBorderBackground(fe, wuxm::Brush{nullptr});
+        }
+        try { if (fe.IsHitTestVisible()) fe.IsHitTestVisible(false); } catch (...) {}
+    } else {
+        if (rendererAlive) EnsureElementBrushArgb(fe, kStartFlyoutBgA, kStartFlyoutBgR, kStartFlyoutBgG, kStartFlyoutBgB);
+        else ApplyBorderBackground(fe, MakeBrush(0xCC, 0x16, 0x18, 0x20));
+        try { if (!fe.IsHitTestVisible()) fe.IsHitTestVisible(true); } catch (...) {}
+    }
+    ApplyCornerRadius(fe, 16.0);
+    ApplyBorderLine(fe, 0.0, nullptr);
+    ClearShadow(fe);
+}
+
 static void StyleFlyoutTemplateChildren(wux::DependencyObject const& root, bool rendererAlive,
                                         std::vector<winrt::weak_ref<wux::FrameworkElement>>* outScrollViewers,
                                         int depth = 0) {
@@ -793,16 +855,40 @@ static void StyleFlyoutTemplateChildren(wux::DependencyObject const& root, bool 
             if (!ch) continue;
             if (auto fe = ch.try_as<wux::FrameworkElement>()) {
                 std::wstring cn = SafeGetName(fe);
-                if (cn == L"MenuFlyoutPresenterBorder" || cn == L"FlyoutPresenterBorder") {
-                    if (rendererAlive) EnsureElementBrushArgb(fe, 1, 0, 0, 0);
-                    else ApplyBorderBackground(fe, MakeBrush(0xCC, 0x16, 0x18, 0x20));
-                    ApplyCornerRadius(fe, 16.0);
-                    ApplyBorderLine(fe, 0.0, nullptr);
-                    ClearShadow(fe);
+                if (outScrollViewers) {
+                    int hit = 0, hasBg = 0, hasChild = -1;
+                    try { hit = fe.IsHitTestVisible() ? 1 : 0; } catch (...) {}
+                    try {
+                        if (auto b = fe.try_as<wuxc::Border>()) { hasBg = b.Background() ? 1 : 0; hasChild = b.Child() ? 1 : 0; }
+                        else if (auto g = fe.try_as<wuxc::Grid>()) { hasBg = g.Background() ? 1 : 0; }
+                        else if (auto p = fe.try_as<wuxc::Panel>()) { hasBg = p.Background() ? 1 : 0; }
+                        else if (auto cp = fe.try_as<wuxc::ContentPresenter>()) { hasBg = cp.Background() ? 1 : 0; }
+                        else if (auto sv = fe.try_as<wuxc::ScrollViewer>()) { hasBg = sv.Background() ? 1 : 0; }
+                        else if (auto ct = fe.try_as<wuxc::Control>()) { hasBg = ct.Background() ? 1 : 0; }
+                    } catch (...) {}
+                    BridgeLog(L"FlyoutChild d=%d i=%d name='%s' type='%s' hit=%d hasBg=%d hasChild=%d",
+                              depth, i, cn.c_str(), SafeGetType(ch).c_str(), hit, hasBg, hasChild);
+                }
+                if (cn == L"MenuFlyoutPresenterBorder" || cn == L"FlyoutPresenterBorder" ||
+                    cn == L"HostedMenuFlyoutPresenterBorder") {
+                    StyleFlyoutBorderElement(fe, rendererAlive);
                 } else if (cn == L"MenuFlyoutPresenterScrollViewer" || cn == L"FlyoutPresenterScrollViewer") {
                     EnsureElementBrushArgb(fe, 0, 0, 0, 0);
                     if (outScrollViewers) {
                         if (auto wk = TryMakeWeak(fe)) outScrollViewers->push_back(wk);
+                    }
+                } else if (depth == 0) {
+                    bool isRootBgHost = static_cast<bool>(fe.try_as<wuxc::Grid>());
+                    if (!isRootBgHost) {
+                        if (auto br = fe.try_as<wuxc::Border>()) {
+                            try { isRootBgHost = (br.Child() != nullptr); } catch (...) {}
+                        }
+                    }
+                    if (isRootBgHost) {
+                        if (rendererAlive) EnsureElementBrushArgb(fe, kStartFlyoutBgA, kStartFlyoutBgR, kStartFlyoutBgG, kStartFlyoutBgB);
+                        else ApplyBorderBackground(fe, MakeBrush(0xCC, 0x16, 0x18, 0x20));
+                        ApplyBorderLine(fe, 0.0, nullptr);
+                        ClearShadow(fe);
                     }
                 }
             }
@@ -998,16 +1084,27 @@ static bool StyleAndCheckTrack(wux::FrameworkElement const& el, TrackedEntry& ou
     }
 
     if (g_target == ProcessTarget::StartMenu) {
+        try {
+            if (auto btn = el.try_as<wuxc::Button>()) {
+                if (auto f = btn.Flyout()) {
+                    if (!f.ShouldConstrainToRootBounds()) f.ShouldConstrainToRootBounds(true);
+                }
+            }
+            if (auto af = wuxcp::FlyoutBase::GetAttachedFlyout(el)) {
+                if (!af.ShouldConstrainToRootBounds()) af.ShouldConstrainToRootBounds(true);
+            }
+            if (auto cf = el.ContextFlyout()) {
+                if (!cf.ShouldConstrainToRootBounds()) cf.ShouldConstrainToRootBounds(true);
+            }
+        } catch (...) {}
         if (n == L"AcrylicOverlay" || n == L"StartDropShadow" || n == L"RootGridDropShadow" ||
             n == L"LayerBorder" || n == L"AccentLayerBorder") {
             try { el.Visibility(wux::Visibility::Collapsed); } catch (...) {}
             return false;
         }
-        if (n == L"MenuFlyoutPresenterBorder" || n == L"FlyoutPresenterBorder") {
-            ApplyBorderBackground(el, rendererAlive ? MakeBrush(1, 0, 0, 0) : MakeBrush(0xCC, 0x16, 0x18, 0x20));
-            ApplyCornerRadius(el, 16.0);
-            ApplyBorderLine(el, 0.0, nullptr);
-            ClearShadow(el);
+        if (n == L"MenuFlyoutPresenterBorder" || n == L"FlyoutPresenterBorder" ||
+            n == L"HostedMenuFlyoutPresenterBorder") {
+            StyleFlyoutBorderElement(el, rendererAlive);
             return false;
         }
         if (n == L"MenuFlyoutPresenterScrollViewer" || n == L"FlyoutPresenterScrollViewer") {
@@ -1016,14 +1113,17 @@ static bool StyleAndCheckTrack(wux::FrameworkElement const& el, TrackedEntry& ou
         }
         if (tn == L"Windows.UI.Xaml.Controls.MenuFlyoutPresenter" ||
             tn == L"Windows.UI.Xaml.Controls.FlyoutPresenter") {
+            int childCount = 0;
+            try { childCount = wuxm::VisualTreeHelper::GetChildrenCount(el); } catch (...) {}
             StyleFlyoutTemplateChildren(el, rendererAlive, &outEntry.auxClearEls);
+            outEntry.flyoutTemplateStyled = (childCount > 0);
             outEntry.kind = PANEL_START_FLYOUT;
             outEntry.priority = 90;
             outEntry.isOuterCanvas = true;
             outEntry.isMenuFlyout = (tn == L"Windows.UI.Xaml.Controls.MenuFlyoutPresenter");
             StyleCanvasForRendererState(el, PANEL_START_FLYOUT, rendererAlive);
-            BridgeLog(L"Matched Start FlyoutPresenter type='%s' name='%s' aux=%zu",
-                      tn.c_str(), n.c_str(), outEntry.auxClearEls.size());
+            BridgeLog(L"Matched Start FlyoutPresenter type='%s' name='%s' children=%d aux=%zu",
+                      tn.c_str(), n.c_str(), childCount, outEntry.auxClearEls.size());
             return true;
         }
         if (n == L"AcrylicBorder") {
@@ -1284,7 +1384,7 @@ static HWND ResolveHostHwndForEntry(const TrackedEntry& entry, HWND& outOriginHw
     return nullptr;
 }
 
-static float ComputeEffectiveOpacity(wux::UIElement const& el) {
+static float ComputeEffectiveOpacity(wux::UIElement const& el, bool queryCompositionVisual = true) {
     float op = 1.0f;
     try {
         wux::DependencyObject cur = el;
@@ -1292,11 +1392,16 @@ static float ComputeEffectiveOpacity(wux::UIElement const& el) {
             if (auto u = cur.try_as<wux::UIElement>()) {
                 if (u.Visibility() == wux::Visibility::Collapsed) return 0.0f;
                 op *= static_cast<float>(u.Opacity());
-                try {
-                    if (auto vis = wuxh::ElementCompositionPreview::GetElementVisual(u)) {
-                        op *= vis.Opacity();
-                    }
-                } catch (...) {}
+                // Popup children must NOT materialize a HandOffVisual via GetElementVisual:
+                // XAML's DCompPropertyChangedListener copies Popup's offset into UIElement_HandOffVisualTransform,
+                // causing hit-testing to double-apply the popup offset and push the popup off-screen.
+                if (queryCompositionVisual) {
+                    try {
+                        if (auto vis = wuxh::ElementCompositionPreview::GetElementVisual(u)) {
+                            op *= vis.Opacity();
+                        }
+                    } catch (...) {}
+                }
                 if (op <= 0.01f) return 0.0f;
             }
             cur = wuxm::VisualTreeHelper::GetParent(cur);
@@ -1333,9 +1438,11 @@ static bool SameComObject(wf::IInspectable const& a, wf::IInspectable const& b) 
 }
 
 static bool IsElementInOpenPopup(wux::FrameworkElement const& el, wux::XamlRoot const& xr,
-                                 bool& outHasPopup, bool& outConstrainedToRoot) {
+                                 bool& outHasPopup, bool& outConstrainedToRoot,
+                                 bool* outIsConstrained = nullptr) {
     outHasPopup = false;
     outConstrainedToRoot = true;
+    if (outIsConstrained) *outIsConstrained = true;
     if (!el) return false;
     wf::Collections::IVectorView<wuxcp::Popup> popups{nullptr};
     try {
@@ -1378,6 +1485,13 @@ static bool IsElementInOpenPopup(wux::FrameworkElement const& el, wux::XamlRoot 
                         outConstrainedToRoot = openPopups[i].ShouldConstrainToRootBounds();
                     } catch (...) {
                         outConstrainedToRoot = true;
+                    }
+                    if (outIsConstrained) {
+                        try {
+                            *outIsConstrained = openPopups[i].IsConstrainedToRootBounds();
+                        } catch (...) {
+                            *outIsConstrained = outConstrainedToRoot;
+                        }
                     }
                     return true;
                 }
@@ -1534,190 +1648,6 @@ static HWND ResolveInputSwitcherHostHwnd(DWORD tid, double expectedW, double exp
         outOriginHwnd = ctx.bestIsPopup ? ctx.best : FindIslandChildOrigin(ctx.best);
     }
     return ctx.best;
-}
-
-// {0657AF73-53FD-47CF-84FF-C8492D2A80A3}
-struct IGeometrySource2DInteropLocal : IUnknown {
-    virtual HRESULT STDMETHODCALLTYPE GetGeometry(ID2D1Geometry** value) = 0;
-    virtual HRESULT STDMETHODCALLTYPE TryGetGeometryUsingFactory(ID2D1Factory* factory, ID2D1Geometry** value) = 0;
-};
-
-namespace winrt::impl {
-template <> inline constexpr guid guid_v<::IGeometrySource2DInteropLocal>{
-    0x0657AF73, 0x53FD, 0x47CF, {0x84, 0xFF, 0xC8, 0x49, 0x2D, 0x2A, 0x80, 0xA3}
-};
-}
-
-using PFN_D2D1CreateFactoryLocal = HRESULT(WINAPI*)(D2D1_FACTORY_TYPE, REFIID, const D2D1_FACTORY_OPTIONS*, void**);
-
-static ID2D1Factory* GetThreadLocalD2D1Factory() {
-    thread_local winrt::com_ptr<ID2D1Factory> s_factory;
-    if (!s_factory) {
-        static PFN_D2D1CreateFactoryLocal s_create = []() -> PFN_D2D1CreateFactoryLocal {
-            HMODULE d2d = LoadLibraryExW(L"d2d1.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-            return d2d ? reinterpret_cast<PFN_D2D1CreateFactoryLocal>(GetProcAddress(d2d, "D2D1CreateFactory")) : nullptr;
-        }();
-        if (s_create) {
-            s_create(D2D1_FACTORY_TYPE_SINGLE_THREADED, __uuidof(ID2D1Factory), nullptr, s_factory.put_void());
-        }
-    }
-    return s_factory.get();
-}
-
-struct CutoutGeometrySource : winrt::implements<CutoutGeometrySource, wg::IGeometrySource2D, IGeometrySource2DInteropLocal, winrt::non_agile> {
-    std::vector<D2D1_ROUNDED_RECT> cutouts;
-
-    explicit CutoutGeometrySource(std::vector<D2D1_ROUNDED_RECT> rects)
-        : cutouts(std::move(rects)) {}
-
-    HRESULT BuildGeometry(ID2D1Factory* factory, ID2D1Geometry** out) {
-        if (!factory || !out) return E_POINTER;
-        *out = nullptr;
-        D2D1_RECT_F outer{-2000.0f, -2000.0f, 10000.0f, 10000.0f};
-        winrt::com_ptr<ID2D1RectangleGeometry> outerGeom;
-        HRESULT hr = factory->CreateRectangleGeometry(&outer, outerGeom.put());
-        if (FAILED(hr) || !outerGeom) return hr;
-
-        winrt::com_ptr<ID2D1Geometry> cur = outerGeom.as<ID2D1Geometry>();
-        for (const auto& rr : cutouts) {
-            winrt::com_ptr<ID2D1RoundedRectangleGeometry> rrGeom;
-            hr = factory->CreateRoundedRectangleGeometry(&rr, rrGeom.put());
-            if (FAILED(hr) || !rrGeom) return hr;
-
-            winrt::com_ptr<ID2D1PathGeometry> pathGeom;
-            hr = factory->CreatePathGeometry(pathGeom.put());
-            if (FAILED(hr) || !pathGeom) return hr;
-
-            winrt::com_ptr<ID2D1GeometrySink> sink;
-            hr = pathGeom->Open(sink.put());
-            if (FAILED(hr) || !sink) return hr;
-
-            hr = cur->CombineWithGeometry(rrGeom.get(), D2D1_COMBINE_MODE_EXCLUDE, nullptr,
-                                          D2D1_DEFAULT_FLATTENING_TOLERANCE, sink.get());
-            HRESULT closeHr = sink->Close();
-            if (FAILED(hr)) return hr;
-            if (FAILED(closeHr)) return closeHr;
-            cur = pathGeom.as<ID2D1Geometry>();
-        }
-        cur.copy_to(out);
-        return S_OK;
-    }
-
-    HRESULT STDMETHODCALLTYPE GetGeometry(ID2D1Geometry** value) override {
-        return BuildGeometry(GetThreadLocalD2D1Factory(), value);
-    }
-
-    HRESULT STDMETHODCALLTYPE TryGetGeometryUsingFactory(ID2D1Factory* factory, ID2D1Geometry** value) override {
-        if (factory) return BuildGeometry(factory, value);
-        return GetGeometry(value);
-    }
-};
-
-struct StartClipCache {
-    winrt::weak_ref<wux::UIElement> weakContent;
-    std::vector<D2D1_ROUNDED_RECT> lastRects;
-    bool active = false;
-};
-
-static StartClipCache& GetStartClipCache() {
-    thread_local StartClipCache s_cache;
-    return s_cache;
-}
-
-static void ClearStartMenuFlyoutClip() {
-    auto& cache = GetStartClipCache();
-    if (!cache.active && cache.lastRects.empty()) return;
-    try {
-        wux::UIElement content{nullptr};
-        if (auto c = cache.weakContent.get()) {
-            content = c;
-        } else if (auto wnd = wux::Window::Current()) {
-            content = wnd.Content();
-        }
-        if (content) {
-            if (auto vis = wuxh::ElementCompositionPreview::GetElementVisual(content)) {
-                vis.Clip(nullptr);
-            }
-        }
-    } catch (...) {}
-    cache.lastRects.clear();
-    cache.weakContent = nullptr;
-    cache.active = false;
-}
-
-static void UpdateStartMenuFlyoutClip(const std::vector<PanelCard>& flyouts, HWND coreHwnd, double scale) {
-    if (flyouts.empty() || !coreHwnd || !IsWindow(coreHwnd) || scale <= 0.1) {
-        ClearStartMenuFlyoutClip();
-        return;
-    }
-    try {
-        auto wnd = wux::Window::Current();
-        if (!wnd) return;
-        auto content = wnd.Content();
-        if (!content) return;
-        auto vis = wuxh::ElementCompositionPreview::GetElementVisual(content);
-        if (!vis) return;
-
-        POINT coreOrigin{0, 0};
-        ClientToScreen(coreHwnd, &coreOrigin);
-        wf::Point contentOff{0.0f, 0.0f};
-        try {
-            contentOff = content.TransformToVisual(nullptr).TransformPoint({0.0f, 0.0f});
-        } catch (...) {}
-
-        auto q25 = [](double v) -> float {
-            return static_cast<float>(std::lround(v * 4.0) * 0.25);
-        };
-        std::vector<D2D1_ROUNDED_RECT> rects;
-        rects.reserve(flyouts.size());
-        for (const auto& fc : flyouts) {
-            D2D1_ROUNDED_RECT rr{};
-            rr.rect.left   = q25((fc.left   - coreOrigin.x) / scale - contentOff.X);
-            rr.rect.top    = q25((fc.top    - coreOrigin.y) / scale - contentOff.Y);
-            rr.rect.right  = q25((fc.right  - coreOrigin.x) / scale - contentOff.X);
-            rr.rect.bottom = q25((fc.bottom - coreOrigin.y) / scale - contentOff.Y);
-            float rad = q25(fc.cornerRadiusPx / scale);
-            rr.radiusX = rad;
-            rr.radiusY = rad;
-            if (rr.rect.right > rr.rect.left + 1.0f && rr.rect.bottom > rr.rect.top + 1.0f) {
-                rects.push_back(rr);
-            }
-        }
-        if (rects.empty()) {
-            ClearStartMenuFlyoutClip();
-            return;
-        }
-
-        auto& cache = GetStartClipCache();
-        if (cache.active && cache.lastRects.size() == rects.size()) {
-            auto prevContent = cache.weakContent.get();
-            if (prevContent && SameComObject(prevContent, content)) {
-                bool same = true;
-                for (size_t i = 0; i < rects.size(); ++i) {
-                    const auto& a = cache.lastRects[i];
-                    const auto& b = rects[i];
-                    if (a.rect.left != b.rect.left || a.rect.top != b.rect.top ||
-                        a.rect.right != b.rect.right || a.rect.bottom != b.rect.bottom ||
-                        a.radiusX != b.radiusX || a.radiusY != b.radiusY) {
-                        same = false;
-                        break;
-                    }
-                }
-                if (same) return;
-            }
-        }
-
-        auto src = winrt::make<CutoutGeometrySource>(rects);
-        wucp::CompositionPath path(src);
-        auto comp = vis.Compositor();
-        auto pathGeom = comp.CreatePathGeometry(path);
-        auto clip = comp.CreateGeometricClip(pathGeom);
-        vis.Clip(clip);
-
-        cache.weakContent = TryMakeWeak(content);
-        cache.lastRects = std::move(rects);
-        cache.active = true;
-    } catch (...) {}
 }
 
 static bool RectContains(const PanelCard& outer, const PanelCard& inner) {
@@ -2557,7 +2487,6 @@ static void EvaluateAndPublish() {
     if (!rendererAlive) {
         if (g_target == ProcessTarget::StartMenu) {
             g_lastStartCardRect = RECT{0, 0, 0, 0};
-            ClearStartMenuFlyoutClip();
         }
         MergeAndPublishAllThreads(false, snapMode);
         return;
@@ -2624,7 +2553,7 @@ static void EvaluateAndPublish() {
                                 }
                             } catch (...) {}
                         }
-                    } else if (entry.kind == PANEL_INPUT_SWITCHER || entry.kind == PANEL_START_FLYOUT) {
+                    } else if (entry.kind == PANEL_INPUT_SWITCHER) {
                         EnsureElementBrushArgb(el, 1, 0, 0, 0);
                         ApplyBorderLine(el, 0.0, nullptr);
                         ClearShadow(el);
@@ -2637,8 +2566,27 @@ static void EvaluateAndPublish() {
                             ClearShadow(aux);
                             ++itAux;
                         }
-                        if (entry.kind == PANEL_START_FLYOUT) {
-                            StyleFlyoutTemplateChildren(el, true, nullptr);
+                    } else if (entry.kind == PANEL_START_FLYOUT) {
+                        EnsureElementBrushArgb(el, kStartFlyoutBgA, kStartFlyoutBgR, kStartFlyoutBgG, kStartFlyoutBgB);
+                        ApplyBorderLine(el, 0.0, nullptr);
+                        ClearShadow(el);
+                        try { if (!el.IsHitTestVisible()) el.IsHitTestVisible(true); } catch (...) {}
+                        if (!entry.flyoutTemplateStyled || rendererJustToggled) {
+                            int cc = 0;
+                            try { cc = wuxm::VisualTreeHelper::GetChildrenCount(el); } catch (...) {}
+                            if (cc > 0) {
+                                entry.auxClearEls.clear();
+                                StyleFlyoutTemplateChildren(el, true, &entry.auxClearEls);
+                                entry.flyoutTemplateStyled = true;
+                            }
+                        }
+                        for (auto itAux = entry.auxClearEls.begin(); itAux != entry.auxClearEls.end();) {
+                            auto aux = itAux->get();
+                            if (!aux) { itAux = entry.auxClearEls.erase(itAux); continue; }
+                            EnsureElementBrushArgb(aux, 0, 0, 0, 0);
+                            ApplyBorderLine(aux, 0.0, nullptr);
+                            ClearShadow(aux);
+                            ++itAux;
                         }
                     } else {
                         if (auto b = el.try_as<wuxc::Border>()) {
@@ -2916,7 +2864,8 @@ static void EvaluateAndPublish() {
 
                     bool hasPopup = false;
                     bool constrained = true;
-                    IsElementInOpenPopup(el, xr, hasPopup, constrained);
+                    bool isConstrainedActual = true;
+                    IsElementInOpenPopup(el, xr, hasPopup, constrained, &isConstrainedActual);
                     if (entry.kind == PANEL_START_FLYOUT && !hasPopup) {
                         entry.flyoutAnim.Reset();
                         localRej |= 0x0800;
@@ -2995,6 +2944,12 @@ static void EvaluateAndPublish() {
                         entry.flyoutAnim.active = true;
                         entry.flyoutAnim.done = false;
                         entry.flyoutAnim.startQpc = QueryQpcNow(entry.flyoutAnim.qpcFreq);
+                        if (entry.kind == PANEL_START_FLYOUT) {
+                            BridgeLog(L"StartFlyout open isMenu=%d root=%p shouldConstrain=%d isConstrained=%d rect=(%d,%d)-(%d,%d)",
+                                      entry.isMenuFlyout ? 1 : 0, rootHwnd,
+                                      constrained ? 1 : 0, isConstrainedActual ? 1 : 0,
+                                      left, top, right, bottom);
+                        }
                         if (entry.kind == PANEL_INPUT_SWITCHER) {
                             entry.flyoutAnim.dockEdge = DetectTaskbarDockEdge(rootHwnd);
                             entry.flyoutAnim.durMs = ReadInputSwitcherAnimationMs();
@@ -3034,7 +2989,7 @@ static void EvaluateAndPublish() {
                            static_cast<double>(entry.flyoutAnim.qpcFreq))
                         : 1000.0;
 
-                    float baseOpacity = ComputeEffectiveOpacity(el);
+                    float baseOpacity = ComputeEffectiveOpacity(el, /*queryCompositionVisual=*/false);
                     if (baseOpacity <= 0.01f) {
                         if (entry.kind == PANEL_START_FLYOUT && elapsedMs < 60.0) {
                             baseOpacity = 1.0f; // Bridge MenuPopupThemeTransition's 1-frame vis.Opacity=0 tick
@@ -3243,50 +3198,6 @@ static void EvaluateAndPublish() {
         if (localCards.size() >= kMaxPanelCards) break;
     }
 
-    if (g_target == ProcessTarget::StartMenu) {
-        std::vector<PanelCard> startFlyoutCards;
-        HWND startCoreHwnd = nullptr;
-        double startScale = 1.0;
-        for (const auto& c : localCards) {
-            if (c.kind == PANEL_START_FLYOUT) {
-                startFlyoutCards.push_back(c);
-            } else if ((c.kind == PANEL_START || c.kind == PANEL_SEARCH) && !startCoreHwnd) {
-                startCoreHwnd = reinterpret_cast<HWND>(static_cast<uintptr_t>(c.hostHwnd));
-            }
-        }
-        if (!startFlyoutCards.empty()) {
-            if (!startCoreHwnd) {
-                try {
-                    if (auto cw = wuc::CoreWindow::GetForCurrentThread()) {
-                        winrt::com_ptr<ICoreWindowInteropLocal> interop;
-                        if (SUCCEEDED(reinterpret_cast<IUnknown*>(winrt::get_abi(cw))
-                                          ->QueryInterface(IID_ICoreWindowInteropLocal, interop.put_void())) &&
-                            interop) {
-                            HWND h = nullptr;
-                            if (SUCCEEDED(interop->get_WindowHandle(&h)) && h && IsWindow(h)) {
-                                startCoreHwnd = GetAncestor(h, GA_ROOT);
-                                if (!startCoreHwnd) startCoreHwnd = h;
-                            }
-                        }
-                    }
-                } catch (...) {}
-            }
-            try {
-                if (auto wnd = wux::Window::Current()) {
-                    if (auto c = wnd.Content()) {
-                        if (auto xr = c.XamlRoot()) {
-                            double sc = xr.RasterizationScale();
-                            if (sc > 0.1 && sc <= 8.0) startScale = sc;
-                        }
-                    }
-                }
-            } catch (...) {}
-            UpdateStartMenuFlyoutClip(startFlyoutCards, startCoreHwnd, startScale);
-        } else {
-            ClearStartMenuFlyoutClip();
-        }
-    }
-
     {
         std::lock_guard<std::mutex> tsLock(g_threadStatesMutex);
         if (hasAnyForThread) {
@@ -3304,7 +3215,94 @@ static void EvaluateAndPublish() {
     MergeAndPublishAllThreads(true, snapMode);
 }
 
+static std::atomic<bool> g_startFlyoutHooksInstalled{false};
+using IFlyoutBase_ShowAt_t = HRESULT(STDMETHODCALLTYPE*)(void* pThis, void* placementTarget);
+using IFlyoutBase5_ShowAt_t = HRESULT(STDMETHODCALLTYPE*)(void* pThis, void* placementTarget, void* showOptions);
+using IMenuFlyout2_ShowAt_t = HRESULT(STDMETHODCALLTYPE*)(void* pThis, void* targetElement, wf::Point point);
+static IFlyoutBase_ShowAt_t IFlyoutBase_ShowAt_Original = nullptr;
+static IFlyoutBase5_ShowAt_t IFlyoutBase5_ShowAt_Original = nullptr;
+static IMenuFlyout2_ShowAt_t IMenuFlyout2_ShowAt_Original = nullptr;
+
+static void ConstrainFlyoutToRoot(void* pThis) {
+    if (!pThis || g_unloading.load()) return;
+    try {
+        wf::IInspectable insp{nullptr};
+        winrt::copy_from_abi(insp, pThis);
+        if (auto fb6 = insp.try_as<wuxcp::IFlyoutBase6>()) {
+            bool before = fb6.ShouldConstrainToRootBounds();
+            if (!before) {
+                fb6.ShouldConstrainToRootBounds(true);
+            }
+            if (g_enableDiagLog.load()) {
+                bool after = fb6.ShouldConstrainToRootBounds();
+                BridgeLog(L"StartMenu ConstrainFlyoutToRoot pThis=%p before=%d after=%d",
+                          pThis, before ? 1 : 0, after ? 1 : 0);
+            }
+        }
+    } catch (...) {}
+}
+
+static HRESULT STDMETHODCALLTYPE IFlyoutBase_ShowAt_Hook(void* pThis, void* placementTarget) {
+    ConstrainFlyoutToRoot(pThis);
+    return IFlyoutBase_ShowAt_Original(pThis, placementTarget);
+}
+
+static HRESULT STDMETHODCALLTYPE IFlyoutBase5_ShowAt_Hook(void* pThis, void* placementTarget, void* showOptions) {
+    ConstrainFlyoutToRoot(pThis);
+    return IFlyoutBase5_ShowAt_Original(pThis, placementTarget, showOptions);
+}
+
+static HRESULT STDMETHODCALLTYPE IMenuFlyout2_ShowAt_Hook(void* pThis, void* targetElement, wf::Point point) {
+    ConstrainFlyoutToRoot(pThis);
+    return IMenuFlyout2_ShowAt_Original(pThis, targetElement, point);
+}
+
+static void EnsureStartMenuFlyoutHooks() {
+    if (g_target != ProcessTarget::StartMenu || g_unloading.load() || g_startFlyoutHooksInstalled.load()) return;
+    try {
+        wuxc::MenuFlyout probe;
+        auto fb = probe.as<wuxcp::IFlyoutBase>();
+        auto fb5 = probe.as<wuxcp::IFlyoutBase5>();
+        auto mf2 = probe.as<wuxc::IMenuFlyout2>();
+        void* pShowAt1 = (*reinterpret_cast<void***>(winrt::get_abi(fb)))[14];
+        void* pShowAt5 = (*reinterpret_cast<void***>(winrt::get_abi(fb5)))[12];
+        void* pMenuShowAt2 = (*reinterpret_cast<void***>(winrt::get_abi(mf2)))[6];
+
+        if (g_startFlyoutHooksInstalled.exchange(true)) return;
+        int registered = 0;
+        if (pShowAt1) {
+            if (Wh_SetFunctionHook(pShowAt1, reinterpret_cast<void*>(IFlyoutBase_ShowAt_Hook),
+                                   reinterpret_cast<void**>(&IFlyoutBase_ShowAt_Original))) {
+                ++registered;
+            }
+        }
+        if (pShowAt5 && pShowAt5 != pShowAt1) {
+            if (Wh_SetFunctionHook(pShowAt5, reinterpret_cast<void*>(IFlyoutBase5_ShowAt_Hook),
+                                   reinterpret_cast<void**>(&IFlyoutBase5_ShowAt_Original))) {
+                ++registered;
+            }
+        }
+        if (pMenuShowAt2 && pMenuShowAt2 != pShowAt1 && pMenuShowAt2 != pShowAt5) {
+            if (Wh_SetFunctionHook(pMenuShowAt2, reinterpret_cast<void*>(IMenuFlyout2_ShowAt_Hook),
+                                   reinterpret_cast<void**>(&IMenuFlyout2_ShowAt_Original))) {
+                ++registered;
+            }
+        }
+        BOOL applied = FALSE;
+        if (registered > 0) {
+            applied = Wh_ApplyHookOperations();
+        }
+        BridgeLog(L"EnsureStartMenuFlyoutHooks p1=%p p5=%p pm2=%p registered=%d applied=%d",
+                  pShowAt1, pShowAt5, pMenuShowAt2, registered, applied ? 1 : 0);
+    } catch (...) {
+        BridgeLog(L"EnsureStartMenuFlyoutHooks EXCEPTION");
+    }
+}
+
 static void EnsureRenderingHookOnCurrentThread() {
+    if (g_target == ProcessTarget::StartMenu) {
+        EnsureStartMenuFlyoutHooks();
+    }
     if (g_renderingHookedOnThread || g_unloading.load()) return;
     try {
         auto token = wuxm::CompositionTarget::Rendering([](wf::IInspectable const&, wf::IInspectable const&) {
@@ -3556,6 +3554,9 @@ static void InitializeTapOnce() {
     if (SUCCEEDED(hr)) {
         g_diagFlags.fetch_or(kDiagTapInjected);
         PublishCards({});
+        if (g_target == ProcessTarget::StartMenu) {
+            EnsureStartMenuFlyoutHooks();
+        }
     } else {
         g_tapInitialized = false;
     }
@@ -3776,6 +3777,7 @@ BOOL Wh_ModInit() {
     else return FALSE;
 
     LoadSettings();
+    BridgeLog(L"Wh_ModInit target=%d version=3.1.15", static_cast<int>(g_target));
     if (InitSharedMemory()) {
         NotifyRendererWake();
     }
@@ -3829,6 +3831,10 @@ void Wh_ModAfterInit() {
 
 void Wh_ModSettingsChanged() {
     LoadSettings();
+}
+
+void Wh_ModBeforeUninit() {
+    g_unloading = true;
 }
 
 void Wh_ModUninit() {

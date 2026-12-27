@@ -2,6 +2,7 @@
 setlocal
 title Win11 Liquid Glass Installer
 
+set "BASE_DIR=%~dp0"
 set "PS_SCRIPT=%~dp0scripts\Apply-Windhawk.ps1"
 if not exist "%PS_SCRIPT%" (
     echo ERROR: Could not find "%PS_SCRIPT%".
@@ -20,10 +21,20 @@ if %errorlevel% equ 0 (
 )
 
 echo.
-if %EXIT_CODE% equ 0 (
-    echo Win11 Liquid Glass installed and started successfully!
-) else (
+if not "%EXIT_CODE%"=="0" (
     echo Installation failed with exit code %EXIT_CODE%. Check logs\apply.log for details.
+    pause
+    exit /b %EXIT_CODE%
 )
+
+echo Win11 Liquid Glass installed and started successfully!
+echo.
+choice /c YN /n /m "Create a Desktop shortcut to launch Win11 Liquid Glass? [Y/N]: "
+if errorlevel 2 goto :done
+if not errorlevel 1 goto :done
+powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$base = $env:BASE_DIR.TrimEnd('\'); $exe = Join-Path $base 'bin\LiquidGlassPanels.exe'; $ico = Join-Path $base 'assets\liquid_glass.ico'; $desk = [Environment]::GetFolderPath('Desktop'); if (-not (Test-Path $exe)) { Write-Host ('WARN: Renderer EXE not found: ' + $exe); exit 0 }; if (-not $desk -or -not (Test-Path $desk)) { Write-Host 'WARN: Desktop folder not found.'; exit 0 }; $lnk = Join-Path $desk 'Win11 Liquid Glass.lnk'; $ws = New-Object -ComObject WScript.Shell; $s = $ws.CreateShortcut($lnk); $s.TargetPath = $exe; $s.WorkingDirectory = (Split-Path -Parent $exe); $s.IconLocation = if (Test-Path $ico) { ($ico + ',0') } else { ($exe + ',0') }; $s.Description = 'Launch Win11 Liquid Glass'; $s.Save(); Write-Host ('Desktop shortcut created: ' + $lnk)"
+
+:done
+echo.
 pause
-exit /b %EXIT_CODE%
+exit /b 0

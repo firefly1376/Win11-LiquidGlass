@@ -20,8 +20,9 @@ enum TrayMenuCmd {
     ID_TRAY_TOGGLE = 1001,
     ID_TRAY_RELOAD = 1002,
     ID_TRAY_OPEN_CONFIG = 1003,
-    ID_TRAY_OPEN_LOG = 1004,
-    ID_TRAY_EXIT = 1005,
+    ID_TRAY_RESET_DEFAULTS = 1004,
+    ID_TRAY_OPEN_LOG = 1005,
+    ID_TRAY_EXIT = 1006,
 };
 
 static bool CardsEqual(const std::vector<lgp::PanelCard>& a, const std::vector<lgp::ActiveCard>& b) {
@@ -74,6 +75,8 @@ static LRESULT CALLBACK TrayWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     (g_app->cfg.enabled && !g_app->paused) ? L"Pause Liquid Glass" : L"Resume Liquid Glass");
         AppendMenuW(menu, MF_STRING, ID_TRAY_RELOAD, L"Reload config.json");
         AppendMenuW(menu, MF_STRING, ID_TRAY_OPEN_CONFIG, L"Open config.json");
+        AppendMenuW(menu, MF_STRING, ID_TRAY_RESET_DEFAULTS, L"Reset to Defaults");
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(menu, MF_STRING, ID_TRAY_OPEN_LOG, L"Open renderer.log");
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(menu, MF_STRING, ID_TRAY_EXIT, L"Exit");
@@ -82,6 +85,7 @@ static LRESULT CALLBACK TrayWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         GetCursorPos(&pt);
         SetForegroundWindow(hwnd);
         UINT cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, nullptr);
+        PostMessageW(hwnd, WM_NULL, 0, 0);
         DestroyMenu(menu);
 
         switch (cmd) {
@@ -97,13 +101,35 @@ static LRESULT CALLBACK TrayWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 g_app->renderer.InvalidateBlur();
                 g_app->forceTbRedraw = true;
                 g_app->forcePopupRedraw = true;
-                lgp::LogLine(g_app->cfg.logDiagnostics, L"Config reloaded (blur=%.1f, refr=%.1f, bezel=%.1f, disp=%.3f)",
+                lgp::LogLine(g_app->cfg.logDiagnostics, L"Config reloaded (blur=%.1f, refr=%.1f, bezel=%.1f, disp=%.3f, sat=%.2f)",
                              g_app->cfg.blurRadiusDip, g_app->cfg.refractionStrengthDip,
-                             g_app->cfg.bezelWidthDip, g_app->cfg.dispersion);
+                             g_app->cfg.bezelWidthDip, g_app->cfg.dispersion, g_app->cfg.saturation);
                 break;
             case ID_TRAY_OPEN_CONFIG:
                 ShellExecuteW(nullptr, L"open", lgp::GlassConfig::DefaultConfigPath().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
                 break;
+            case ID_TRAY_RESET_DEFAULTS: {
+                int ans = MessageBoxW(
+                    nullptr,
+                    L"Reset config.json to default values?\n\u662f\u5426\u5c06 config.json \u6062\u590d\u4e3a\u9ed8\u8ba4\u503c\uff1f",
+                    L"Liquid Glass",
+                    MB_YESNO | MB_ICONQUESTION | MB_TOPMOST | MB_SETFOREGROUND);
+                if (ans == IDYES) {
+                    g_app->cfg = lgp::GlassConfig{};
+                    g_app->paused = false;
+                    bool saved = g_app->cfg.Save();
+                    g_app->cfgMtime = lgp::GlassConfig::GetFileMtime(lgp::GlassConfig::DefaultConfigPath());
+                    g_app->renderer.UpdateConfig(g_app->cfg);
+                    g_app->renderer.InvalidateBlur();
+                    g_app->forceTbRedraw = true;
+                    g_app->forcePopupRedraw = true;
+                    lgp::LogLine(g_app->cfg.logDiagnostics,
+                                 L"Config reset to defaults (saved=%d, blur=%.1f, refr=%.1f, bezel=%.1f, disp=%.3f, sat=%.2f)",
+                                 saved ? 1 : 0, g_app->cfg.blurRadiusDip, g_app->cfg.refractionStrengthDip,
+                                 g_app->cfg.bezelWidthDip, g_app->cfg.dispersion, g_app->cfg.saturation);
+                }
+                break;
+            }
             case ID_TRAY_OPEN_LOG:
                 ShellExecuteW(nullptr, L"open", lgp::GlassConfig::DefaultLogPath().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
                 break;
@@ -195,13 +221,15 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR lpCmdLine, int) {
         bool iconOk = (hTestIcon != nullptr);
         if (hTestIcon) DestroyIcon(hTestIcon);
 
-        lgp::LogLine(true, L"SELF-TEST v3 RESULT: capture=%d frame=%d borderless=%d clickThrough=%d diff=%d icon=%d",
-                     capOk ? 1 : 0, frameOk ? 1 : 0, borderlessOk ? 1 : 0, clickOk ? 1 : 0, diffOk ? 1 : 0, iconOk ? 1 : 0);
+        bool cfgOk = lgp::GlassConfig::SelfTestCommentParser();
+        lgp::LogLine(true, L"SELF-TEST v3 RESULT: capture=%d frame=%d borderless=%d clickThrough=%d diff=%d icon=%d cfg=%d",
+                     capOk ? 1 : 0, frameOk ? 1 : 0, borderlessOk ? 1 : 0, clickOk ? 1 : 0, diffOk ? 1 : 0, iconOk ? 1 : 0, cfgOk ? 1 : 0);
         app.renderer.Shutdown();
         timeEndPeriod(1);
         if (!clickOk) return 3;
         if (!diffOk) return 4;
         if (!iconOk) return 5;
+        if (!cfgOk) return 6;
         return (capOk && frameOk && borderlessOk) ? 0 : 2;
     }
 
@@ -301,9 +329,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR lpCmdLine, int) {
                 app.renderer.InvalidateBlur();
                 app.forceTbRedraw = true;
                 app.forcePopupRedraw = true;
-                lgp::LogLine(app.cfg.logDiagnostics, L"Hot-reloaded config.json (blur=%.1f, refr=%.1f, disp=%.3f, tint=%.2f)",
+                lgp::LogLine(app.cfg.logDiagnostics, L"Hot-reloaded config.json (blur=%.1f, refr=%.1f, disp=%.3f, sat=%.2f, tint=%.2f)",
                              app.cfg.blurRadiusDip, app.cfg.refractionStrengthDip,
-                             app.cfg.dispersion, app.cfg.baseTintAlpha);
+                             app.cfg.dispersion, app.cfg.saturation, app.cfg.baseTintAlpha);
             }
         }
 
@@ -385,6 +413,14 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR lpCmdLine, int) {
                              popupCards.size(), popupCards[0].processName.c_str(), c.kind,
                              c.left, c.top, c.right, c.bottom, c.right - c.left, c.bottom - c.top,
                              c.cornerRadiusPx, static_cast<unsigned long long>(c.hostHwnd));
+                if (popupCards.size() > 1) {
+                    const auto& c2 = popupCards[1].card;
+                    lgp::LogLine(app.cfg.logDiagnostics,
+                                 L"Popup cards second: %s kind=%u rect=(%d,%d)-(%d,%d) %dx%d r=%.1f hwnd=0x%llX",
+                                 popupCards[1].processName.c_str(), c2.kind,
+                                 c2.left, c2.top, c2.right, c2.bottom, c2.right - c2.left, c2.bottom - c2.top,
+                                 c2.cornerRadiusPx, static_cast<unsigned long long>(c2.hostHwnd));
+                }
             } else {
                 lgp::LogLine(app.cfg.logDiagnostics, L"Popup cards=0");
             }

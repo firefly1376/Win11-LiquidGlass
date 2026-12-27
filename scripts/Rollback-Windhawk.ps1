@@ -1,7 +1,8 @@
 #requires -Version 5.1
 param(
     [string]$WindhawkDir = '',
-    [switch]$RemoveStartup
+    [switch]$RemoveStartup,
+    [switch]$RemoveDesktopShortcut
 )
 
 $ErrorActionPreference = 'Stop'
@@ -108,6 +109,24 @@ try {
         if (Get-ItemProperty -Path $runPath -Name 'LiquidGlassPanels' -ErrorAction SilentlyContinue) {
             Remove-ItemProperty -Path $runPath -Name 'LiquidGlassPanels' -Force
             Write-Host 'Removed HKCU Run startup entry: LiquidGlassPanels'
+        }
+    }
+
+    if ($RemoveStartup -or $RemoveDesktopShortcut) {
+        $desktopDir = [Environment]::GetFolderPath('Desktop')
+        if ($desktopDir -and (Test-Path $desktopDir)) {
+            $shortcutPath = Join-Path $desktopDir 'Win11 Liquid Glass.lnk'
+            if (Test-Path $shortcutPath) {
+                $expectedExe = Join-Path $BaseDir 'bin\LiquidGlassPanels.exe'
+                $wsh = New-Object -ComObject WScript.Shell
+                $sc = $wsh.CreateShortcut($shortcutPath)
+                if ($sc.TargetPath -and [string]::Equals($sc.TargetPath, $expectedExe, [StringComparison]::OrdinalIgnoreCase)) {
+                    Remove-Item -Path $shortcutPath -Force
+                    Write-Host "Removed Desktop shortcut: $shortcutPath"
+                } else {
+                    Write-Host "Kept unrelated Desktop shortcut (target=$($sc.TargetPath)): $shortcutPath"
+                }
+            }
         }
     }
 

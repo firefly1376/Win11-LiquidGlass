@@ -2,6 +2,7 @@
 setlocal
 title Win11 Liquid Glass Uninstaller
 
+set "BASE_DIR=%~dp0"
 set "PS_SCRIPT=%~dp0scripts\Rollback-Windhawk.ps1"
 if not exist "%PS_SCRIPT%" (
     echo ERROR: Could not find "%PS_SCRIPT%".
@@ -21,6 +22,7 @@ if %errorlevel% equ 0 (
 
 echo.
 if %EXIT_CODE% equ 0 (
+    powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$base = $env:BASE_DIR.TrimEnd('\'); $exe = Join-Path $base 'bin\LiquidGlassPanels.exe'; $desk = [Environment]::GetFolderPath('Desktop'); if ($desk -and (Test-Path $desk)) { $lnk = Join-Path $desk 'Win11 Liquid Glass.lnk'; if (Test-Path $lnk) { $ws = New-Object -ComObject WScript.Shell; $s = $ws.CreateShortcut($lnk); if ($s.TargetPath -and [string]::Equals($s.TargetPath, $exe, [StringComparison]::OrdinalIgnoreCase)) { Remove-Item -Path $lnk -Force; Write-Host ('Removed Desktop shortcut: ' + $lnk) } } }"
     echo Win11 Liquid Glass uninstalled and Windhawk settings restored.
 ) else (
     echo Uninstall failed with exit code %EXIT_CODE%. Check logs\rollback.log for details.

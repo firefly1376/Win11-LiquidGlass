@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -14,11 +15,11 @@ namespace lgp {
 struct GlassConfig {
     bool enabled = true;
     int maxFps = 240;
-    float blurRadiusDip = 2.0f;
+    float blurRadiusDip = 0.0f;
     float bezelWidthDip = 30.0f;
     float refractionStrengthDip = 27.0f;
     float dispersion = 0.032f;
-    float saturation = 1.32f;
+    float saturation = 1.00f;
     float baseTintAlpha = 0.18f;
     float maxTintAlpha = 0.38f;
     float specularStrength = 0.78f;
@@ -66,6 +67,55 @@ struct GlassConfig {
         size_t b = s.size();
         while (b > a && std::isspace(static_cast<unsigned char>(s[b - 1]))) --b;
         s = s.substr(a, b - a);
+    }
+
+    static std::string StripJsonComments(const std::string& raw) {
+        std::string out;
+        out.reserve(raw.size());
+        size_t i = 0;
+        if (raw.size() >= 3 &&
+            static_cast<unsigned char>(raw[0]) == 0xEF &&
+            static_cast<unsigned char>(raw[1]) == 0xBB &&
+            static_cast<unsigned char>(raw[2]) == 0xBF) {
+            i = 3;
+        }
+        bool inString = false;
+        while (i < raw.size()) {
+            char c = raw[i];
+            if (inString) {
+                out.push_back(c);
+                if (c == '\\' && i + 1 < raw.size()) {
+                    out.push_back(raw[i + 1]);
+                    i += 2;
+                    continue;
+                }
+                if (c == '"') {
+                    inString = false;
+                }
+                ++i;
+                continue;
+            }
+            if (c == '"') {
+                inString = true;
+                out.push_back(c);
+                ++i;
+                continue;
+            }
+            if (c == '/' && i + 1 < raw.size() && raw[i + 1] == '/') {
+                i += 2;
+                while (i < raw.size() && raw[i] != '\n') ++i;
+                continue;
+            }
+            if (c == '/' && i + 1 < raw.size() && raw[i + 1] == '*') {
+                i += 2;
+                while (i + 1 < raw.size() && !(raw[i] == '*' && raw[i + 1] == '/')) ++i;
+                i = (i + 1 < raw.size()) ? (i + 2) : raw.size();
+                continue;
+            }
+            out.push_back(c);
+            ++i;
+        }
+        return out;
     }
 
     static bool ParseJsonValue(const std::string& json, const char* key, std::string& outVal) {
@@ -118,34 +168,53 @@ struct GlassConfig {
     bool Save(const std::wstring& path = DefaultConfigPath()) const {
         std::ofstream f(std::filesystem::path(path), std::ios::binary | std::ios::trunc);
         if (!f.is_open()) return false;
-        f << "{\n"
-          << "  \"enabled\": " << (enabled ? "true" : "false") << ",\n"
-          << "  \"maxFps\": " << maxFps << ",\n"
-          << "  \"blurRadiusDip\": " << blurRadiusDip << ",\n"
-          << "  \"bezelWidthDip\": " << bezelWidthDip << ",\n"
-          << "  \"refractionStrengthDip\": " << refractionStrengthDip << ",\n"
-          << "  \"dispersion\": " << dispersion << ",\n"
-          << "  \"saturation\": " << saturation << ",\n"
-          << "  \"baseTintAlpha\": " << baseTintAlpha << ",\n"
-          << "  \"maxTintAlpha\": " << maxTintAlpha << ",\n"
-          << "  \"specularStrength\": " << specularStrength << ",\n"
-          << "  \"shadowAlpha\": " << shadowAlpha << ",\n"
-          << "  \"shadowRadiusDip\": " << shadowRadiusDip << ",\n"
-          << "  \"excludePanelFromCapture\": " << (excludePanelFromCapture ? "true" : "false") << ",\n"
-          << "  \"logDiagnostics\": " << (logDiagnostics ? "true" : "false") << "\n"
-          << "}\n";
+        auto fmt = [](const char* spec, auto v) -> std::string {
+            char buf[64]{};
+            std::snprintf(buf, sizeof(buf), spec, v);
+            return std::string(buf);
+        };
+        auto writeLine = [&](const char* key, const std::string& val, bool comma, const char* comment) {
+            std::string prefix = std::string("  \"") + key + "\": " + val + (comma ? "," : "");
+            f << prefix;
+            size_t pad = (prefix.size() < 38) ? (38 - prefix.size()) : 2;
+            f << std::string(pad, ' ') << "// " << comment << "\n";
+        };
+        f << "{\n";
+        writeLine("enabled", enabled ? "true" : "false", true,
+                  "全局开关 (true/false) | Master switch (true/false)");
+        writeLine("maxFps", std::to_string(maxFps), true,
+                  "弹窗刷新率上限 (15-240) | Max popup refresh rate in FPS (15-240)");
+        writeLine("blurRadiusDip", fmt("%.1f", blurRadiusDip), true,
+                  "玻璃内部模糊半径，0=完全清透 (0-32 DIP) | Interior blur radius, 0=crystal clear (0-32 DIP)");
+        writeLine("bezelWidthDip", fmt("%.1f", bezelWidthDip), true,
+                  "边缘折射倒角宽度 (4-120 DIP) | Edge refraction bezel width (4-120 DIP)");
+        writeLine("refractionStrengthDip", fmt("%.1f", refractionStrengthDip), true,
+                  "边缘光学折射强度 (-80-80 DIP) | Optical refraction strength (-80-80 DIP)");
+        writeLine("dispersion", fmt("%.3f", dispersion), true,
+                  "边缘 RGB 色散强度 (0-0.6) | Edge RGB chromatic dispersion (0-0.6)");
+        writeLine("saturation", fmt("%.2f", saturation), true,
+                  "玻璃内背景饱和度，1.0=原色 (0-2.5) | Interior background saturation, 1.0=neutral (0-2.5)");
+        writeLine("baseTintAlpha", fmt("%.2f", baseTintAlpha), true,
+                  "亮背景玻璃底色透明度下限 (0-0.9) | Min glass tint opacity on bright backdrops (0-0.9)");
+        writeLine("maxTintAlpha", fmt("%.2f", maxTintAlpha), true,
+                  "暗背景玻璃底色透明度上限 (0-0.95, >=baseTintAlpha) | Max glass tint opacity on dark backdrops (0-0.95)");
+        writeLine("specularStrength", fmt("%.2f", specularStrength), true,
+                  "边缘镜面高光强度 (0-2.0) | Edge Fresnel specular highlight intensity (0-2.0)");
+        writeLine("shadowAlpha", fmt("%.2f", shadowAlpha), true,
+                  "外投影浓度 (0-0.8) | Drop shadow opacity (0-0.8)");
+        writeLine("shadowRadiusDip", fmt("%.1f", shadowRadiusDip), true,
+                  "外投影扩散半径 (0-60 DIP) | Drop shadow blur radius (0-60 DIP)");
+        writeLine("excludePanelFromCapture", excludePanelFromCapture ? "true" : "false", true,
+                  "捕获时排除面板自身，防文字重影 (true/false) | Exclude shell panels from WGC capture (true/false)");
+        writeLine("logDiagnostics", logDiagnostics ? "true" : "false", false,
+                  "是否写入 logs/renderer.log 诊断日志 (true/false) | Write diagnostics to logs/renderer.log (true/false)");
+        f << "}\n";
         return f.good();
     }
 
-    bool LoadOrCreate(const std::wstring& path = DefaultConfigPath()) {
-        std::ifstream f(std::filesystem::path(path), std::ios::binary);
-        if (!f.is_open()) {
-            Save(path);
-            return true;
-        }
-        std::ostringstream ss;
-        ss << f.rdbuf();
-        std::string json = ss.str();
+    bool LoadFromString(const std::string& raw) {
+        *this = GlassConfig{};
+        std::string json = StripJsonComments(raw);
 
         ParseBool(json, "enabled", enabled);
         ParseInt(json, "maxFps", maxFps, 15, 240);
@@ -163,6 +232,58 @@ struct GlassConfig {
         ParseBool(json, "logDiagnostics", logDiagnostics);
         if (maxTintAlpha < baseTintAlpha) maxTintAlpha = baseTintAlpha;
         return true;
+    }
+
+    bool LoadOrCreate(const std::wstring& path = DefaultConfigPath()) {
+        std::ifstream f(std::filesystem::path(path), std::ios::binary);
+        if (!f.is_open()) {
+            Save(path);
+            return true;
+        }
+        std::ostringstream ss;
+        ss << f.rdbuf();
+        return LoadFromString(ss.str());
+    }
+
+    static bool SelfTestCommentParser() {
+        GlassConfig defs;
+        if (defs.blurRadiusDip != 0.0f || defs.saturation != 1.00f) return false;
+        const std::string sample =
+            "\xEF\xBB\xBF"
+            "/* block comment /* inner */\n"
+            "{\n"
+            "  \"enabled\": false, // 开关 | toggle\n"
+            "  \"maxFps\": 120, // 帧率 | fps\n"
+            "  \"blurRadiusDip\": 3.5, // 模糊 | blur\n"
+            "  \"bezelWidthDip\": 22.0, // 倒角 | bezel\n"
+            "  \"refractionStrengthDip\": -12.5, // 折射 | refraction\n"
+            "  \"dispersion\": 0.125, // 色散 | dispersion\n"
+            "  \"saturation\": 1.45, // 饱和度 | saturation\n"
+            "  \"baseTintAlpha\": 0.25, // 底色下限 | base tint\n"
+            "  \"maxTintAlpha\": 0.55, // 底色上限 | max tint\n"
+            "  \"specularStrength\": 1.15, // 高光 | specular\n"
+            "  \"shadowAlpha\": 0.42, // 阴影 | shadow\n"
+            "  \"shadowRadiusDip\": 24.0, // 阴影半径 | shadow radius\n"
+            "  \"excludePanelFromCapture\": false, // 排除捕获 | exclude\n"
+            "  \"logDiagnostics\": false // 最后一行无逗号 | last key without comma\n"
+            "}\n";
+        GlassConfig parsed;
+        parsed.LoadFromString(sample);
+        auto nearEq = [](float a, float b) { return std::fabs(a - b) < 1e-3f; };
+        return !parsed.enabled &&
+               parsed.maxFps == 120 &&
+               nearEq(parsed.blurRadiusDip, 3.5f) &&
+               nearEq(parsed.bezelWidthDip, 22.0f) &&
+               nearEq(parsed.refractionStrengthDip, -12.5f) &&
+               nearEq(parsed.dispersion, 0.125f) &&
+               nearEq(parsed.saturation, 1.45f) &&
+               nearEq(parsed.baseTintAlpha, 0.25f) &&
+               nearEq(parsed.maxTintAlpha, 0.55f) &&
+               nearEq(parsed.specularStrength, 1.15f) &&
+               nearEq(parsed.shadowAlpha, 0.42f) &&
+               nearEq(parsed.shadowRadiusDip, 24.0f) &&
+               !parsed.excludePanelFromCapture &&
+               !parsed.logDiagnostics;
     }
 
     static FILETIME GetFileMtime(const std::wstring& path) {

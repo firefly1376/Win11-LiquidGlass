@@ -1,16 +1,16 @@
 {
-  "enabled": true,
-  "maxFps": 240,
-  "blurRadiusDip": 2.0,
-  "bezelWidthDip": 30,
-  "refractionStrengthDip": 27,
-  "dispersion": 0.032,
-  "saturation": 1.32,
-  "baseTintAlpha": 0.18,
-  "maxTintAlpha": 0.38,
-  "specularStrength": 0.78,
-  "shadowAlpha": 0.30,
-  "shadowRadiusDip": 16,
-  "excludePanelFromCapture": true,
-  "logDiagnostics": true
+  "enabled": true,                    // 全局开关 (true/false) | Master switch (true/false)
+  "maxFps": 240,                      // 弹窗刷新率上限 (15-240) | Max popup refresh rate in FPS (15-240)
+  "blurRadiusDip": 0.0,               // 玻璃内部模糊半径，0=完全清透 (0-32 DIP) | Interior blur radius, 0=crystal clear (0-32 DIP)
+  "bezelWidthDip": 30.0,              // 边缘折射倒角宽度 (4-120 DIP) | Edge refraction bezel width (4-120 DIP)
+  "refractionStrengthDip": 27.0,      // 边缘光学折射强度 (-80-80 DIP) | Optical refraction strength (-80-80 DIP)
+  "dispersion": 0.032,                // 边缘 RGB 色散强度 (0-0.6) | Edge RGB chromatic dispersion (0-0.6)
+  "saturation": 1.00,                 // 玻璃内背景饱和度，1.0=原色 (0-2.5) | Interior background saturation, 1.0=neutral (0-2.5)
+  "baseTintAlpha": 0.18,              // 亮背景玻璃底色透明度下限 (0-0.9) | Min glass tint opacity on bright backdrops (0-0.9)
+  "maxTintAlpha": 0.38,               // 暗背景玻璃底色透明度上限 (0-0.95, >=baseTintAlpha) | Max glass tint opacity on dark backdrops (0-0.95)
+  "specularStrength": 0.78,           // 边缘镜面高光强度 (0-2.0) | Edge Fresnel specular highlight intensity (0-2.0)
+  "shadowAlpha": 0.30,                // 外投影浓度 (0-0.8) | Drop shadow opacity (0-0.8)
+  "shadowRadiusDip": 16.0,            // 外投影扩散半径 (0-60 DIP) | Drop shadow blur radius (0-60 DIP)
+  "excludePanelFromCapture": true,    // 捕获时排除面板自身，防文字重影 (true/false) | Exclude shell panels from WGC capture (true/false)
+  "logDiagnostics": true              // 是否写入 logs/renderer.log 诊断日志 (true/false) | Write diagnostics to logs/renderer.log (true/false)
 }

@@ -2326,7 +2326,7 @@ private:
         if (FAILED(d3dDevice_->CreatePixelShader(blurBlob->GetBufferPointer(), blurBlob->GetBufferSize(), nullptr, psBlur_.put()))) return false;
         if (FAILED(d3dDevice_->CreatePixelShader(compBlob->GetBufferPointer(), compBlob->GetBufferSize(), nullptr, psComposite_.put()))) return false;
         if (FAILED(d3dDevice_->CreatePixelShader(diffBlob->GetBufferPointer(), diffBlob->GetBufferSize(), nullptr, psDiff_.put()))) return false;
-        LogLine(logEnabled_, L"HLSL v3.15 shaders compiled cleanly");
+        LogLine(logEnabled_, L"HLSL v3.18 shaders compiled cleanly");
         return true;
     }
 
