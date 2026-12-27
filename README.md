@@ -141,6 +141,7 @@ ShellExperienceHost.exe ─────┘         ▼
 - 如果使用 **开始菜单/任务栏/通知中心** 其他 Windhawk 美化 Mod，请先禁用它们以免抢占 XAML Diagnostics 单消费者槽位。
 - 如果同时使用 **Wallpaper Engine**，打开 Win11 搜索时若出现任务栏背景变黑/动态壁纸暂停，请在 Wallpaper Engine 中添加规则：`设置 → 性能 → 应用程序规则 → 添加 shellhost.exe → 条件：全屏时 → 动作：保持运行`。
 - 本项目仅包含 `local@liquid-glass-panel-bridge` 与 `LiquidGlassPanels` 原创实现，不包含任何第三方 Windhawk Mod 源码。
+- 对于双显机型，建议开启独显直连，集成显卡可能无法满足液态玻璃的渲染要求。
 
 ---
 
