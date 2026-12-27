@@ -11,14 +11,17 @@ if not exist "%PS_SCRIPT%" (
 )
 
 net session >nul 2>&1
-if %errorlevel% equ 0 (
-    powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%PS_SCRIPT%" -RegisterStartup -Launch
-    set "EXIT_CODE=%errorlevel%"
-) else (
-    echo Requesting Administrator privileges to install the Windhawk bridge mod...
-    powershell.exe -NoProfile -Command "$s = $env:PS_SCRIPT; $p = Start-Process powershell.exe -Verb RunAs -Wait -PassThru -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File',('\"' + $s + '\"'),'-RegisterStartup','-Launch'); exit $p.ExitCode"
-    set "EXIT_CODE=%errorlevel%"
-)
+if %errorlevel% equ 0 goto :elevated
+echo Requesting Administrator privileges to install the Windhawk bridge mod...
+powershell.exe -NoProfile -Command "$s = $env:PS_SCRIPT; $p = Start-Process powershell.exe -Verb RunAs -Wait -PassThru -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File',('\"' + $s + '\"'),'-RegisterStartup','-Launch'); exit $p.ExitCode"
+set "EXIT_CODE=%errorlevel%"
+goto :after_apply
+
+:elevated
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%PS_SCRIPT%" -RegisterStartup -Launch
+set "EXIT_CODE=%errorlevel%"
+
+:after_apply
 
 echo.
 if not "%EXIT_CODE%"=="0" (
