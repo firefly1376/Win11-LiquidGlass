@@ -445,6 +445,75 @@ public:
                 active ? 1 : 0);
     }
 
+    bool VerifyTaskbarZOrderRecovery() {
+        HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr);
+        if (!tray || !IsWindowVisible(tray) ||
+            ((GetWindowLongPtrW(tray, GWL_EXSTYLE) & WS_EX_TOPMOST) == 0)) {
+            LogLine(true, L"Taskbar Z-order recovery verification: SKIP (tray unavailable or not topmost)");
+            return true;
+        }
+        HWND insertAfter = ResolveTaskbarInsertAfter(tray);
+        if (!insertAfter) {
+            LogLine(true, L"Taskbar Z-order recovery verification: SKIP (no insertAfter)");
+            return true;
+        }
+
+        auto demote = [&]() -> bool {
+            SetWindowPos(tbHwnd_, HWND_NOTOPMOST, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+            SetWindowPos(tbHwnd_, HWND_BOTTOM, monRect_.left, tbTop_, monW_, tbH_,
+                         SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW);
+            Sleep(10);
+            return (GetWindowLongPtrW(tbHwnd_, GWL_EXSTYLE) & WS_EX_TOPMOST) == 0;
+        };
+
+        auto checkRestored = [&]() -> bool {
+            bool isTop = (GetWindowLongPtrW(tbHwnd_, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+            bool behindOk = (insertAfter == HWND_TOPMOST) || IsProperlyBehind(tbHwnd_, tray, overlayHwnd_);
+            return isTop && behindOk;
+        };
+
+        // Phase 1: re-promotion on initial show
+        bool demoted1 = demote();
+        bool tbShownLocal = false;
+        lastTbInsertAfter_ = nullptr;
+        EnsureOverlayPos(tbHwnd_, insertAfter, monRect_.left, tbTop_, monW_, tbH_, tbShownLocal, lastTbInsertAfter_);
+        tbShown_.store(tbShownLocal);
+        bool phase1Ok = demoted1 && checkRestored();
+
+        // Phase 2: stationary drift self-healing (tbShown_ == true, lastTbInsertAfter_ == insertAfter)
+        bool demoted2 = demote();
+        EnsureTaskbarZOrder(tray);
+        bool phase2Ok = demoted2 && checkRestored();
+
+        HideTaskbarOverlay();
+        bool ok = phase1Ok && phase2Ok;
+        LogLine(true, L"Taskbar Z-order recovery verification: %s (demoted1=%d phase1=%d demoted2=%d phase2=%d)",
+                ok ? L"PASS" : L"FAIL", demoted1 ? 1 : 0, phase1Ok ? 1 : 0, demoted2 ? 1 : 0, phase2Ok ? 1 : 0);
+        return ok;
+    }
+
+    void EnsureTaskbarZOrder(HWND trayHwnd) {
+        if (!tbShown_.load() || !tbHwnd_) return;
+        HWND insertAfter = ResolveTaskbarInsertAfter(trayHwnd);
+        if (!insertAfter) return;
+        bool tbShownLocal = tbShown_.load();
+        bool zUpdated = EnsureOverlayPos(tbHwnd_, insertAfter, monRect_.left, tbTop_, monW_, tbH_, tbShownLocal, lastTbInsertAfter_);
+        tbShown_.store(tbShownLocal);
+        if (zUpdated) {
+            uint64_t nowMs = GetTickCount64();
+            if (nowMs - lastTbZLogMs_ >= 1000) {
+                lastTbZLogMs_ = nowMs;
+                int targetTop = (insertAfter == HWND_TOPMOST)
+                    ? 1
+                    : ((GetWindowLongPtrW(insertAfter, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0 ? 1 : 0);
+                int selfTop = (GetWindowLongPtrW(tbHwnd_, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0 ? 1 : 0;
+                LogLine(logEnabled_, L"Taskbar Z-order synced: tray=0x%p targetTop=%d selfTop=%d prevOfTb=0x%p",
+                        trayHwnd, targetTop, selfTop, GetWindow(tbHwnd_, GW_HWNDPREV));
+            }
+        }
+    }
+
     bool VerifyClickThrough() {
         // Programmatic hit-test verification WITHOUT moving user cursor
         SetWindowPos(overlayHwnd_, HWND_TOPMOST, monRect_.left, monRect_.top, monW_, popupH_,
@@ -1134,7 +1203,11 @@ public:
         }
 
         bool wasTbShown = tbShown_.load();
-        HWND insertAfter = (trayHwnd && IsWindow(trayHwnd)) ? trayHwnd : HWND_BOTTOM;
+        HWND insertAfter = ResolveTaskbarInsertAfter(trayHwnd);
+        if (!insertAfter) {
+            HideTaskbarOverlay();
+            return false;
+        }
         // Never hold d3dMutex_ across Win32 SetWindowPos calls
         bool tbShownLocal = wasTbShown;
         EnsureOverlayPos(tbHwnd_, insertAfter, monRect_.left, tbTop_, monW_, tbH_, tbShownLocal, lastTbInsertAfter_);
@@ -1438,28 +1511,93 @@ public:
     }
 
 private:
-    static bool IsWindowAbove(HWND a, HWND b) {
-        if (!a || !b || a == b) return false;
-        HWND cur = GetWindow(a, GW_HWNDNEXT);
-        for (int i = 0; i < 64 && cur; ++i) {
-            if (cur == b) return true;
-            cur = GetWindow(cur, GW_HWNDNEXT);
+    static bool IsProperlyBehind(HWND hwnd, HWND target, HWND otherOverlay) {
+        if (!hwnd || !target || hwnd == target || !IsWindow(target)) return false;
+        bool targetTopmost = (GetWindowLongPtrW(target, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+        bool selfTopmost = (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+        if (selfTopmost != targetTopmost) return false;
+
+        RECT hwndRect{};
+        if (!GetWindowRect(hwnd, &hwndRect)) return false;
+
+        HWND cur = GetWindow(hwnd, GW_HWNDPREV);
+        for (int i = 0; i < 64 && cur; ++i, cur = GetWindow(cur, GW_HWNDPREV)) {
+            if (cur == target) return true;
+            if (cur == otherOverlay) continue;
+            if (!IsWindowVisible(cur) || IsIconic(cur)) continue;
+            DWORD cloaked = 0;
+            if (SUCCEEDED(DwmGetWindowAttribute(cur, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked != 0) {
+                continue;
+            }
+            LONG_PTR ex = GetWindowLongPtrW(cur, GWL_EXSTYLE);
+            if ((ex & WS_EX_LAYERED) && (ex & WS_EX_TRANSPARENT)) continue;
+            if (ex & WS_EX_LAYERED) {
+                COLORREF crKey = 0;
+                BYTE alpha = 255;
+                DWORD lwaFlags = 0;
+                if (GetLayeredWindowAttributes(cur, &crKey, &alpha, &lwaFlags) &&
+                    (lwaFlags & LWA_ALPHA) && alpha == 0) {
+                    continue;
+                }
+            }
+            wchar_t cls[64]{};
+            if (GetClassNameW(cur, cls, ARRAYSIZE(cls))) {
+                if (_wcsicmp(cls, L"tooltips_class32") == 0 ||
+                    _wcsicmp(cls, L"IME") == 0 ||
+                    _wcsicmp(cls, L"MSCTFIME UI") == 0) {
+                    continue;
+                }
+            }
+            RECT wr{};
+            if (FAILED(DwmGetWindowAttribute(cur, DWMWA_EXTENDED_FRAME_BOUNDS, &wr, sizeof(wr)))) {
+                if (!GetWindowRect(cur, &wr)) continue;
+            }
+            if ((wr.right - wr.left) <= 1 || (wr.bottom - wr.top) <= 1) continue;
+            RECT hit{};
+            if (!IntersectRect(&hit, &wr, &hwndRect)) continue;
+            return false;
         }
         return false;
     }
 
+    HWND ResolveTaskbarInsertAfter(HWND trayHwnd) const {
+        if (!trayHwnd || !IsWindow(trayHwnd)) {
+            trayHwnd = FindWindowW(L"Shell_TrayWnd", nullptr);
+        }
+        if (!trayHwnd || !IsWindow(trayHwnd)) {
+            return nullptr;
+        }
+        DWORD band = 0;
+        if (pGetWindowBand_ && pGetWindowBand_(trayHwnd, &band) && band > 1) {
+            return HWND_TOPMOST;
+        }
+        return trayHwnd;
+    }
+
     bool EnsureOverlayPos(HWND hwnd, HWND insertAfter, int x, int y, int w, int h, bool& shown, HWND& lastAfter) {
-        if (!hwnd) return false;
+        if (!hwnd || !insertAfter) return false;
         bool vis = IsWindowVisible(hwnd) != FALSE;
         bool needZ = !shown || !vis || (lastAfter != insertAfter);
-        if (!needZ && insertAfter != HWND_TOPMOST && insertAfter != HWND_BOTTOM) {
-            if (IsWindowAbove(hwnd, insertAfter)) needZ = true;
+        if (!needZ) {
+            if (insertAfter == HWND_TOPMOST) {
+                if ((GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) == 0) {
+                    needZ = true;
+                }
+            } else if (insertAfter != HWND_BOTTOM && IsWindow(insertAfter)) {
+                HWND otherOverlay = (hwnd == tbHwnd_) ? overlayHwnd_ : tbHwnd_;
+                if (!IsProperlyBehind(hwnd, insertAfter, otherOverlay)) {
+                    needZ = true;
+                }
+            }
         }
         if (needZ) {
             if (insertAfter != HWND_TOPMOST && insertAfter != HWND_BOTTOM && IsWindow(insertAfter)) {
                 bool targetTopmost = (GetWindowLongPtrW(insertAfter, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
                 bool selfTopmost = (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
-                if (!targetTopmost && selfTopmost) {
+                if (targetTopmost && !selfTopmost) {
+                    SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+                } else if (!targetTopmost && selfTopmost) {
                     SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0,
                                  SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
                 }
@@ -2516,6 +2654,7 @@ private:
     HANDLE frameEvent_ = nullptr;
     HWND lastPopupInsertAfter_ = nullptr;
     HWND lastTbInsertAfter_ = nullptr;
+    uint64_t lastTbZLogMs_ = 0;
     std::atomic<bool> popupShown_{false};
     std::atomic<bool> tbShown_{false};
     std::atomic<bool> tbUiAnimating_{false};

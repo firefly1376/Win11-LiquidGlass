@@ -56,7 +56,7 @@
 
 ## 🚀 快速安装（推荐） / Quick Install
 
-1. 前往 [Releases](../../releases) 下载最新 **`Win11-LiquidGlass-v1.2.1-x64.zip`** 并解压到任意固定目录（例如 `D:\Tools\Win11-LiquidGlass`）。
+1. 前往 [Releases](../../releases) 下载最新 **`Win11-LiquidGlass-v1.2.2-x64.zip`** 并解压到任意固定目录（例如 `D:\Tools\Win11-LiquidGlass`）。
 2. 双击 **`Install.bat`**（自动请求管理员权限），脚本会完成：
    - 自动探测 Windhawk 安装目录、`AppDataPath` 与注册表路径；
    - 备份现有 Windhawk Mod 注册表到 `backup\`；
@@ -103,13 +103,13 @@
 只要本机安装了 Windhawk（自带 Clang 工具链与 `windhawk.lib`），无需额外安装 Visual Studio 或 Windows SDK：
 
 ```powershell
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\Build.ps1 -Version 1.2.1 -SelfTest -Package
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\Build.ps1 -Version 1.2.2 -SelfTest -Package
 ```
 
 常用参数：
 - `-WindhawkDir <path>`：手动指定 Windhawk 安装目录
 - `-RegenerateIcon`：重新程序化生成 `assets\liquid_glass.ico` 及预览 PNG
-- `-SelfTest`：构建后运行 `LiquidGlassPanels.exe --self-test`（校验无边框捕获、点击穿透、差分查询、30 帧弹窗压测、内嵌图标与 JSONC 配置解析 `cfg`）
+- `-SelfTest`：构建后运行 `LiquidGlassPanels.exe --self-test`（校验无边框捕获、点击穿透、任务栏 Z-order 自愈 `zOrder`、差分查询、30 帧弹窗压测、内嵌图标与 JSONC 配置解析 `cfg`）
 - `-Package`：生成便携分发包 `dist\Win11-LiquidGlass-v<Version>-x64.zip` 与 `dist\SHA256SUMS.txt`
 
 ---

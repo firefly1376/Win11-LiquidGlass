@@ -1,7 +1,7 @@
 #requires -Version 5.1
 param(
     [string]$WindhawkDir = '',
-    [string]$Version = '1.2.1',
+    [string]$Version = '1.2.2',
     [switch]$RegenerateIcon,
     [switch]$SelfTest,
     [switch]$Package

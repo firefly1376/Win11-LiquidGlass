@@ -191,6 +191,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR lpCmdLine, int) {
 
     if (selfTest) {
         bool clickOk = app.renderer.VerifyClickThrough();
+        bool zOrderOk = app.renderer.VerifyTaskbarZOrderRecovery();
         HMONITOR hMon = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
         bool capOk = app.renderer.EnsureCaptureStarted(hMon);
         bool frameOk = capOk && app.renderer.WaitForFirstFrame(2500);
@@ -222,14 +223,15 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR lpCmdLine, int) {
         if (hTestIcon) DestroyIcon(hTestIcon);
 
         bool cfgOk = lgp::GlassConfig::SelfTestCommentParser();
-        lgp::LogLine(true, L"SELF-TEST v3 RESULT: capture=%d frame=%d borderless=%d clickThrough=%d diff=%d icon=%d cfg=%d",
-                     capOk ? 1 : 0, frameOk ? 1 : 0, borderlessOk ? 1 : 0, clickOk ? 1 : 0, diffOk ? 1 : 0, iconOk ? 1 : 0, cfgOk ? 1 : 0);
+        lgp::LogLine(true, L"SELF-TEST v3 RESULT: capture=%d frame=%d borderless=%d clickThrough=%d zOrder=%d diff=%d icon=%d cfg=%d",
+                     capOk ? 1 : 0, frameOk ? 1 : 0, borderlessOk ? 1 : 0, clickOk ? 1 : 0, zOrderOk ? 1 : 0, diffOk ? 1 : 0, iconOk ? 1 : 0, cfgOk ? 1 : 0);
         app.renderer.Shutdown();
         timeEndPeriod(1);
         if (!clickOk) return 3;
         if (!diffOk) return 4;
         if (!iconOk) return 5;
         if (!cfgOk) return 6;
+        if (!zOrderOk) return 7;
         return (capOk && frameOk && borderlessOk) ? 0 : 2;
     }
 
@@ -364,10 +366,12 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR lpCmdLine, int) {
             else popupCards.push_back(c);
         }
 
+        bool occChecked = false;
         if (!tbCards.empty()) {
             HWND trayHwnd = reinterpret_cast<HWND>(static_cast<uintptr_t>(tbCards[0].card.hostHwnd));
             HWND fg = GetForegroundWindow();
             if (fg != lastFgHwnd || (now - lastOccCheckMs) >= 50 || lastTbOccluded) {
+                occChecked = true;
                 lastFgHwnd = fg;
                 lastOccCheckMs = now;
                 std::wstring blockerCls;
@@ -442,6 +446,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR lpCmdLine, int) {
                 app.lastTbCards.clear();
                 app.lastTbCards.reserve(tbCards.size());
                 for (const auto& tc : tbCards) app.lastTbCards.push_back(tc.card);
+            } else if (occChecked) {
+                HWND trayHwnd = reinterpret_cast<HWND>(static_cast<uintptr_t>(tbCards[0].card.hostHwnd));
+                app.renderer.EnsureTaskbarZOrder(trayHwnd);
             }
         } else {
             app.renderer.HideTaskbarOverlay();
